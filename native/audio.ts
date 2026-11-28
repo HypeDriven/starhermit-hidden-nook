@@ -37,7 +37,6 @@ export function loadSfx(): void {
   for (const name of new Set([...eventFiles.values()].flat())) {
     loadClip(`sfx/${name}.opus`).then((c) => { clips.set(name, c); }, (e: unknown) => console.warn(`sfx ${name}: ${String(e)}`));
   }
-  renderRoomTone().then((c) => { tone = c; }, (e: unknown) => console.warn(`audio: ${String(e)}`));
 }
 
 /** Plays a logical event's clip (a seeded choice among its variants); silent while it loads. */
@@ -76,7 +75,17 @@ let tone: AudioClip | null = null;
 let toneSound: Sound | null = null;
 
 /** Each frame: the room tone's loop starts once it is rendered and the mixer runs. */
+let __bedsStarted = false;
+function startBeds(): void {
+  if (__bedsStarted) return;
+  __bedsStarted = true;
+  void (async () => {
+    renderRoomTone().then((c) => { tone = c; }, (e: unknown) => console.warn(`audio: ${String(e)}`));
+  })();
+}
+
 export function update(): void {
+  startBeds();
   if (context.state !== "running" || !tone || toneSound) return;
   try { toneSound = playClip(tone, { bus: "effects", gain: 0.0001, loop: true }); toneSound.fade(GAIN.ambience, 1.5); }
   catch { toneSound = null; }
