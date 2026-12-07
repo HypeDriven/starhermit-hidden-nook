@@ -12,7 +12,7 @@
     "metadataSource": "starhermit.txt",
     "createdAt": "2026-09-01T07:01:01.892098+00:00",
     "coverArtSource": "manifest",
-    "coverArtUpdatedAt": "2026-12-01T23:11:38.280508+00:00",
+    "coverArtUpdatedAt": "2026-12-07T15:47:28.335301+00:00",
     "submittedByUserId": "2712e04e-461b-4d23-81ae-e40b429128a8",
     "submittedByUsername": "starhermit",
     "hosting": {
@@ -22,9 +22,9 @@
       "pinnedCommitSha": null,
       "deployedCommitSha": null,
       "deployError": null,
-      "deployedAt": "2026-12-01T23:11:38.260065+00:00",
+      "deployedAt": "2026-12-07T15:47:28.322579+00:00",
       "externalLaunchUrl": null,
-      "engineVersion": "1.55.0",
+      "engineVersion": "1.58.0",
       "deployWarning": null
     },
     "description": "Search detailed miniature rooms for hidden objects before the candle timer burns down.",
@@ -36,19 +36,19 @@
     "links": [],
     "isDisabled": false
   },
-  "publishedAt": "2026-12-01T23:11:38.386Z",
-  "sourceCommit": "196cfa39df9c496e764f91f50e9ecf3986f62b42",
-  "bytesReceived": 2604992,
-  "archiveSha256": "56d2ac1c3ab9df539291cdf42217a54ace9fd1fea20ceecb9b72295a42bd99a8",
+  "publishedAt": "2026-12-07T15:47:28.479Z",
+  "sourceCommit": "8181e7939adaeaeec36cdefbc00757d7012ce06f",
+  "bytesReceived": 2701898,
+  "archiveSha256": "01e2358dbe308353c494c8538da483cbaaa0182001fd011a1fbfbf6a24045263",
   "indexSha256": "fcaaf6d35bc94f49bf995b4bc7f2bcc972295f178a35bd6407e7ded6ae6f8004",
   "result": {
     "clientPublished": true,
     "serverImageLoaded": false,
     "imageDigest": null,
-    "bytesReceived": 2604992,
+    "bytesReceived": 2701898,
     "mode": "replace",
     "filesRemoved": 0,
-    "engineVersion": "1.55.0",
+    "engineVersion": "1.58.0",
     "deployWarning": null
   },
   "liveVerification": {
