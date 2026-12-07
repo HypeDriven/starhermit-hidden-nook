@@ -20,6 +20,8 @@ export function usedKeys() {
   for (const f of readdirSync(new URL('native/', ROOT)).filter((n) => n.endsWith('.ts'))) codeKeys(read('native/' + f), ['setStatus', 'K']).forEach((k) => keys.add(k));
   for (const s of C.TUTORIAL_STEPS) keys.add(s.text);
   for (const t of C.THEMES) keys.add(t.name);
+  for (const t of C.CASE_TITLES) keys.add(t);
+  for (const n of Object.values(C.CARD_NOTES)) keys.add(n);
   return [...keys].filter((k) => /[A-Za-z]/.test(k) && k !== 'Hidden Nook').sort();
 }
 

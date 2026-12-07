@@ -1,0 +1,20 @@
+# The Dense room challenge: one long strip of 30 names in a single wave. The
+# rules card, Begin, the strip's progress line, then Escape and Leave round.
+until 300 Hidden Nook
+frames 60
+click =Challenge
+until 60 Dense room
+frames 10
+click Dense room — 30 objects on one long strip
+until 60 Begin
+frames 10
+save dense-setup
+click =Begin
+until 400 =Pause
+frames 30
+expect Wave 1 of 1
+expect 0 / 30 found
+save dense-round
+key Escape 1
+until 60 The clock is stopped
+frames 10

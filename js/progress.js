@@ -27,6 +27,7 @@
       foundTotal: 0,
       dailyStreak: { last: null, count: 0 },
       tutorialDone: false,
+      cards: {},                     // kind -> { firstAt, count, sample }
       checksum: '',
     };
   }
@@ -59,6 +60,12 @@
     d.foundTotal = Math.max(0, Math.floor(Number(doc.foundTotal) || 0));
     if (isObj(doc.dailyStreak)) d.dailyStreak = { last: typeof doc.dailyStreak.last === 'string' ? doc.dailyStreak.last : null, count: Math.max(0, Math.floor(Number(doc.dailyStreak.count) || 0)) };
     d.tutorialDone = !!doc.tutorialDone;
+    if (isObj(doc.cards)) for (var ck in doc.cards) {
+      var c = doc.cards[ck];
+      if (isObj(c) && typeof c.firstAt === 'number') d.cards[ck] = {
+        firstAt: c.firstAt, count: Math.max(1, Math.floor(Number(c.count) || 1)), sample: String(c.sample || ''),
+      };
+    }
     return seal(d);
   }
   /** The engine save's data as a document (null when none or unusable). */
@@ -92,6 +99,15 @@
     var rs = r.dailyStreak, ls = d.dailyStreak;
     if ((rs.last || '') > (ls.last || '') || (rs.last === ls.last && rs.count > ls.count)) d.dailyStreak = { last: rs.last, count: rs.count };
     d.tutorialDone = d.tutorialDone || r.tutorialDone;
+    for (var ck in r.cards) {
+      var rc = r.cards[ck], lc = d.cards[ck];
+      if (!lc) d.cards[ck] = { firstAt: rc.firstAt, count: rc.count, sample: rc.sample };
+      else d.cards[ck] = {
+        firstAt: Math.min(lc.firstAt, rc.firstAt),
+        count: Math.max(lc.count, rc.count),
+        sample: rc.firstAt < lc.firstAt ? rc.sample : (lc.sample || rc.sample),
+      };
+    }
     d.updatedAt = Math.max(d.updatedAt, r.updatedAt);
     return seal(d);
   }

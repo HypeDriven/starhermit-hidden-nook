@@ -32,7 +32,7 @@ import {
   type Material, type Texture,
 } from "starhermit:scene";
 import { OffscreenCanvas } from "starhermit:canvas";
-import { Content as C, Rules as R, type Level, type Theme } from "./classic.ts";
+import { Content as C, Rules as R, type Level, type RoomComposition, type Theme } from "./classic.ts";
 import type { Look } from "./quality.ts";
 
 const clamp = (v: number, a: number, b: number): number => Math.max(a, Math.min(b, v));
@@ -50,16 +50,36 @@ let root = new Group();
 scene.add(root);
 let owned: { dispose(): void }[] = [];
 let pickables: Object3D[] = [];
-interface ItemView { group: Group; ring: Mesh; ringMat: MeshBasicMaterial; baseY: number; bobPhase: number; found: boolean; hinted: boolean; lift: number }
+interface ColorEntry {
+  mat: MeshLambertMaterial | MeshStandardMaterial | MeshPhysicalMaterial | MeshBasicMaterial;
+  full: Color; mono: Color; emissiveFull?: Color; emissiveMono?: Color; threshold: number; blend: number;
+}
+interface ItemView { group: Group; ring: Mesh; ringMat: MeshBasicMaterial; baseY: number; bobPhase: number; found: boolean; hinted: boolean; lift: number; radar: boolean; radarMat: MeshBasicMaterial | null; radarDisc?: Mesh; cloth?: Group; lifted: number; covered: boolean; change?: string; before?: [number, number]; after: [number, number]; colorMats?: ColorEntry[] }
 export const itemViews = new Map<number, ItemView>();
 let particles: Points | null = null;
 let moteBase: Float32Array | null = null;
 let flame: Mesh | null = null;
 let pendulum: Mesh | null = null;
 let candleLight: PointLight | null = null;
+let lampLight: PointLight | null = null;
 let keyLight: DirectionalLight | null = null;
 let hemi: HemisphereLight | null = null;
 let hemiBase = 1;
+let currentTheme: Theme | null = null;
+let roomSurfaces: Object3D[] = [];
+// Color-in bonus room state (progressive painting from monochrome to full theme color)
+let colorEntries: ColorEntry[] = [];
+let colorSink: ColorEntry[] | null = null;
+let colorProgress = 0;
+let colorVisual = 0;
+let colorTheme: { bgFull: Color; bgMono: Color; keyFull: Color; keyMono: Color; fillFull: Color; fillMono: Color } | null = null;
+// Night search state (dimmed silhouette room + moving warm candle pool)
+let nightMode = false;
+let searchLight: PointLight | null = null;
+let searchCandle: Group | null = null;
+let searchFlame: Mesh | null = null;
+const candleTarget = new Vector3(0, 1.8, -0.8);
+const candlePos = new Vector3(0, 1.8, -0.8);
 let clockT = 0;
 export let focusIndex = -1;
 
@@ -187,6 +207,24 @@ function environment(): Texture | null {
 
 // ---- materials and geometry --------------------------------------------------------------------
 function own<T extends { dispose(): void }>(o: T): T { owned.push(o); return o; }
+function toMono(c: Color): Color {
+  const l = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+  return new Color(clamp(l * 0.84 + 0.10, 0, 1), clamp(l * 0.82 + 0.10, 0, 1), clamp(l * 0.78 + 0.11, 0, 1));
+}
+function trackColor<T extends MeshLambertMaterial | MeshStandardMaterial | MeshPhysicalMaterial | MeshBasicMaterial>(m: T): T {
+  if (!colorSink) return m;
+  const full = m.color.clone();
+  const mono = toMono(full);
+  const entry: ColorEntry = { mat: m, full, mono, threshold: 0, blend: 0 };
+  if ("emissive" in m && m.emissive && (m.emissive.r > 0 || m.emissive.g > 0 || m.emissive.b > 0)) {
+    entry.emissiveFull = m.emissive.clone();
+    entry.emissiveMono = toMono(m.emissive).multiplyScalar(0.35);
+    m.emissive.copy(entry.emissiveMono);
+  }
+  m.color.copy(mono);
+  colorSink.push(entry);
+  return m;
+}
 interface Extra { map?: Texture | null; emissive?: number | Color; emissiveIntensity?: number; transparent?: boolean; opacity?: number }
 /** Lit material for the budget: Lambert on Low (no PBR), Standard otherwise. */
 function mat(color: number, rough?: number, metal?: number, extra?: Extra): MeshLambertMaterial | MeshStandardMaterial {
@@ -199,14 +237,14 @@ function mat(color: number, rough?: number, metal?: number, extra?: Extra): Mesh
       if (extra.transparent != null) m.transparent = extra.transparent;
       if (extra.opacity != null) m.opacity = extra.opacity;
     }
-    return own(m);
+    return trackColor(own(m));
   }
-  return own(new MeshStandardMaterial({ color, roughness: rough ?? 0.7, metalness: metal || 0.05, ...(extra ?? {}) } as ConstructorParameters<typeof MeshStandardMaterial>[0]));
+  return trackColor(own(new MeshStandardMaterial({ color, roughness: rough ?? 0.7, metalness: metal || 0.05, ...(extra ?? {}) } as ConstructorParameters<typeof MeshStandardMaterial>[0])));
 }
 /** Glossy pieces (glazed ceramic, polished metal, lacquer) get a clear coat at "detailed" on High+. */
 function gloss(color: number, rough: number, metal: number, coat?: number): MeshLambertMaterial | MeshStandardMaterial | MeshPhysicalMaterial {
   if (!look || !look.detailed || look.budget.material !== "physical") return mat(color, rough, metal);
-  return own(new MeshPhysicalMaterial({ color, roughness: rough, metalness: metal || 0.05, clearcoat: coat ?? 0.7, clearcoatRoughness: 0.18 }));
+  return trackColor(own(new MeshPhysicalMaterial({ color, roughness: rough, metalness: metal || 0.05, clearcoat: coat ?? 0.7, clearcoatRoughness: 0.18 })));
 }
 function geo<T extends BufferGeometry>(g: T): T { return own(g); }
 function canvasTex(c: OffscreenCanvas, rx: number, ry: number): Texture {
@@ -222,16 +260,26 @@ function seg(n: number, min = 6): number { return Math.max(min, Math.round(n * (
 const scaled = (hex: number, k: number): number => new Color(hex).multiplyScalar(k).getHex();
 
 // ---- the room ------------------------------------------------------------------------------------
-function buildRoom(t: Theme, decoSeed: number): void {
+function buildRoom(t: Theme, decoSeed: number, room?: RoomComposition): void {
   const detailed = !!look && look.detailed;
-  scene.background = new Color(t.fog);
-  scene.fog = new Fog(t.fog, 22, 46);
+  currentTheme = t;
+  colorEntries = [];
+  colorProgress = 0;
+  colorVisual = 0;
+  colorTheme = level?.colorIn ? {
+    bgFull: new Color(t.fog), bgMono: toMono(new Color(t.fog)),
+    keyFull: new Color(t.key), keyMono: new Color(0xe4e4e0),
+    fillFull: new Color(t.fill), fillMono: new Color(0xa0a4ae),
+  } : null;
+  colorSink = level?.colorIn ? colorEntries : null;
+  scene.background = colorTheme ? colorTheme.bgMono.clone() : new Color(t.fog);
+  scene.fog = new Fog(colorTheme ? colorTheme.bgMono.getHex() : t.fog, 22, 46);
 
   // lighting: one dominant warm key + soft fill + hemisphere ambience
-  hemi = new HemisphereLight(t.fill, 0x4a3a28, t.ambient * 1.6);
+  hemi = new HemisphereLight(colorTheme ? colorTheme.fillMono.getHex() : t.fill, 0x4a3a28, t.ambient * 1.6);
   hemiBase = hemi.intensity;
   root.add(hemi);
-  const key = new DirectionalLight(t.key, 2.4);
+  const key = new DirectionalLight(colorTheme ? colorTheme.keyMono.getHex() : t.key, 2.4);
   key.position.set(6, 9, 7);
   key.target.position.set(0, 1.5, -0.5);
   key.shadow.bias = -0.0003;
@@ -241,16 +289,16 @@ function buildRoom(t: Theme, decoSeed: number): void {
   keyLight = key;
   applyShadows();
   // warm interior fill so the miniature room reads even on dim themes
-  const lamp = new PointLight(0xffe0b0, 30, 30, 1.8);
-  lamp.position.set(0, 5.2, 1.5);
-  root.add(lamp);
+  lampLight = new PointLight(0xffe0b0, 30, 30, 1.8);
+  lampLight.position.set(0, 5.2, 1.5);
+  root.add(lampLight);
 
   const rng = R.mulberry32(decoSeed);
   const texSize = look ? look.budget.texture : 64;
   const woodA = detailed ? canvasTex(woodTexture(decoSeed ^ 0x51, 0, texSize), 2, 1) : null;
   const floorTex = detailed ? canvasTex(woodTexture(decoSeed ^ 0xf1, 4, texSize), 3, 2) : null;
   const add = (m: Mesh, x: number, y: number, z: number, cast = false, receive = true): Mesh => {
-    m.position.set(x, y, z); m.castShadow = cast; m.receiveShadow = receive; root.add(m); return m;
+    m.position.set(x, y, z); m.castShadow = cast; m.receiveShadow = receive; root.add(m); roomSurfaces.push(m); return m;
   };
 
   // floor + two walls (miniature room, open dollhouse front)
@@ -268,28 +316,32 @@ function buildRoom(t: Theme, decoSeed: number): void {
   const grooveGeo = geo(new BoxGeometry(13, 0.02, 0.05));
   for (let i = 0; i < 6; i++) add(new Mesh(grooveGeo, plankMat), 0, 0.005, -4 + i * 1.6, false, false);
 
-  // back-wall shelves
-  const shelfMat = mat(0x6b4a2f, detailed ? 0.62 : 0.8, 0.05, woodA ? { map: woodA } : undefined);
-  const shelfGeo = geo(new BoxGeometry(11, 0.16, 1.2));
-  for (const y of [2.2, 3.6]) add(new Mesh(shelfGeo, shelfMat), 0, y - 0.55, -3.6, true);
-  // side table + crates + rug
-  const tableMat = detailed && look && look.budget.material === "physical"
-    ? own(new MeshPhysicalMaterial({ color: 0x74543a, roughness: 0.55, metalness: 0.02, clearcoat: 0.35, clearcoatRoughness: 0.35, map: woodA }))
-    : mat(0x74543a, 0.75);
-  add(new Mesh(geo(new BoxGeometry(6.4, 0.18, 1.8)), tableMat), 0, 0.82, 0.6, true);
-  const legGeo = geo(new BoxGeometry(0.22, 0.82, 0.22));
-  for (const x of [-2.6, 2.6]) add(new Mesh(legGeo, shelfMat), x, 0.41, 0.6, detailed, false);
-  const crateTex = detailed ? canvasTex(woodTexture(decoSeed ^ 0xc7, 3, texSize), 1, 1) : null;
-  const crateMat = mat(0x7a5c3a, 0.85, 0.05, crateTex ? { map: crateTex } : undefined);
-  const crateGeo = geo(new BoxGeometry(1.1, 0.9, 1.1));
-  for (let i = 0; i < 3; i++) {
-    const crate = add(new Mesh(crateGeo, crateMat), -2 + i * 2, 0.45, -0.2, true);
-    crate.rotation.y = (rng() - 0.5) * 0.4;
+  if (room) buildComposedFurniture(room, woodA);
+  else {
+    // back-wall shelves
+    const shelfMat = mat(0x6b4a2f, detailed ? 0.62 : 0.8, 0.05, woodA ? { map: woodA } : undefined);
+    const shelfGeo = geo(new BoxGeometry(11, 0.16, 1.2));
+    for (const y of [2.2, 3.6]) add(new Mesh(shelfGeo, shelfMat), 0, y - 0.55, -3.6, true);
+    // side table + crates + rug
+    const tableMat = detailed && look && look.budget.material === "physical"
+      ? own(new MeshPhysicalMaterial({ color: 0x74543a, roughness: 0.55, metalness: 0.02, clearcoat: 0.35, clearcoatRoughness: 0.35, map: woodA }))
+      : mat(0x74543a, 0.75);
+    add(new Mesh(geo(new BoxGeometry(6.4, 0.18, 1.8)), tableMat), 0, 0.82, 0.6, true);
+    const legGeo = geo(new BoxGeometry(0.22, 0.82, 0.22));
+    for (const x of [-2.6, 2.6]) add(new Mesh(legGeo, shelfMat), x, 0.41, 0.6, detailed, false);
+    const crateTex = detailed ? canvasTex(woodTexture(decoSeed ^ 0xc7, 3, texSize), 1, 1) : null;
+    const crateMat = mat(0x7a5c3a, 0.85, 0.05, crateTex ? { map: crateTex } : undefined);
+    const crateGeo = geo(new BoxGeometry(1.1, 0.9, 1.1));
+    for (let i = 0; i < 3; i++) {
+      const crate = add(new Mesh(crateGeo, crateMat), -2 + i * 2, 0.45, -0.2, true);
+      crate.rotation.y = (rng() - 0.5) * 0.4;
+    }
   }
   const rugTex = detailed ? canvasTex(rugTexture(texSize), 1, 1) : null;
-  add(new Mesh(geo(new CylinderGeometry(2.6, 2.6, 0.04, seg(detailed ? 64 : 40, 24))), mat(0x7a3a44, 0.98, 0, rugTex ? { map: rugTex } : undefined)), 0, 0.02, 1.8);
+  add(new Mesh(geo(new CylinderGeometry(2.6, 2.6, 0.04, seg(detailed ? 64 : 40, 24))), mat(room?.accent ?? 0x7a3a44, 0.98, 0, rugTex ? { map: rugTex } : undefined)), 0, 0.02, 1.8);
 
-  if (detailed) buildTrim(t);
+  if (room) buildRoomArt(room);
+  else if (detailed) buildTrim(t);
 
   // animated details: candle flame, wall-clock pendulum, dust motes
   add(new Mesh(geo(new CylinderGeometry(0.09, 0.11, 0.5, seg(12))), mat(0xf0e6c8, 0.6)), 5.4, 4.0, -3.6, false, false);
@@ -334,6 +386,99 @@ function buildRoom(t: Theme, decoSeed: number): void {
   })));
   moteBase = pos.slice();
   root.add(particles);
+
+  // Distribute color-in unlock thresholds evenly across every room material so each find paints a visible wave of surfaces.
+  colorSink = null;
+  if (colorEntries.length) {
+    colorEntries.forEach((e, idx) => { e.threshold = 0.04 + (idx / Math.max(1, colorEntries.length)) * 0.9; });
+  }
+
+  // Night search moving candle (added to root only while nightMode is active)
+  searchLight = new PointLight(0xffb454, 36, 9.5, 1.45);
+  searchCandle = new Group();
+  const wax = new Mesh(geo(new CylinderGeometry(0.055, 0.065, 0.34, seg(10))), own(new MeshBasicMaterial({ color: 0xf4e8cc })));
+  wax.position.y = -0.22;
+  const saucer = new Mesh(geo(new CylinderGeometry(0.14, 0.12, 0.04, seg(12))), own(new MeshBasicMaterial({ color: 0xb08d57 })));
+  saucer.position.y = -0.39;
+  searchFlame = new Mesh(geo(new ConeGeometry(0.05, 0.16, seg(8))), own(new MeshBasicMaterial({ color: new Color(0xffcf6a).multiplyScalar(detailed ? 5 : 1) })));
+  searchFlame.position.y = 0.02;
+  searchCandle.add(wax, saucer, searchFlame);
+  candleTarget.set(0, 1.8, -0.8);
+  candlePos.copy(candleTarget);
+  syncNightMode();
+}
+
+function buildComposedFurniture(room: RoomComposition, woodTexture: Texture | null): void {
+  const wood = mat(room.wood, 0.76, 0.04, woodTexture ? { map: woodTexture } : undefined);
+  const trim = mat(room.accent, 0.58);
+  for (const [x, y, z, w, d] of room.furniture) {
+    const top = new Mesh(geo(new BoxGeometry(w, 0.16, d)), wood);
+    top.position.set(x, y - 0.08, z);
+    top.castShadow = top.receiveShadow = true;
+    root.add(top);
+    const edge = new Mesh(geo(new BoxGeometry(w, 0.065, 0.04)), trim);
+    edge.position.set(x, y - 0.09, z + d * 0.5);
+    root.add(edge);
+    const onWall = z < -2;
+    const height = onWall ? 0.38 : y - 0.16;
+    const support = geo(new BoxGeometry(0.22, height, onWall ? 0.45 : 0.22));
+    for (const dx of [-w * 0.41, w * 0.41]) {
+      const leg = new Mesh(support, wood);
+      leg.position.set(x + dx, y - 0.16 - height * 0.5, z - d * 0.23);
+      leg.castShadow = true;
+      root.add(leg);
+    }
+  }
+}
+
+/** Each composition has its own wall illustration, visible at every quality level. */
+function buildRoomArt(room: RoomComposition): void {
+  const c = new OffscreenCanvas(160, 100);
+  const g = c.getContext("2d");
+  if (room.decoration === "window") {
+    const sky = g.createLinearGradient(0, 0, 0, 100);
+    sky.addColorStop(0, "#87b8bf");
+    sky.addColorStop(1, "#f5d291");
+    g.fillStyle = sky;
+    g.fillRect(0, 0, 160, 100);
+    g.fillStyle = "#557d67";
+    g.beginPath();
+    g.moveTo(0, 90); g.lineTo(0, 60); g.quadraticCurveTo(35, 42, 78, 73);
+    g.quadraticCurveTo(115, 39, 160, 63); g.lineTo(160, 100); g.lineTo(0, 100);
+    g.fill();
+    g.fillStyle = "#f3e3be";
+    g.fillRect(77, 0, 6, 100); g.fillRect(0, 46, 160, 6);
+  } else if (room.decoration === "tapestry") {
+    g.fillStyle = "#823d46";
+    g.fillRect(0, 0, 160, 100);
+    g.strokeStyle = "#e6a474";
+    g.lineWidth = 3;
+    g.strokeRect(5, 5, 150, 90);
+    for (const x of [28, 80, 132]) {
+      g.beginPath();
+      g.moveTo(x, 26); g.lineTo(x + 14, 50); g.lineTo(x, 74); g.lineTo(x - 14, 50); g.closePath();
+      g.stroke();
+    }
+  } else {
+    g.fillStyle = "#222c4d";
+    g.fillRect(0, 0, 160, 100);
+    g.strokeStyle = "#a7aec7";
+    g.beginPath(); g.arc(80, 50, 35, 0, Math.PI * 2); g.stroke();
+    g.strokeStyle = "#e1bf7a";
+    g.fillStyle = "#fff1c7";
+    const points = [[53, 60], [72, 37], [82, 55], [100, 28], [117, 48]] as const;
+    g.beginPath(); g.moveTo(...points[0]);
+    for (const [x, y] of points.slice(1)) g.lineTo(x, y);
+    g.stroke();
+    for (const [x, y] of points) { g.beginPath(); g.arc(x, y, 2.5, 0, Math.PI * 2); g.fill(); }
+  }
+  const frame = new Mesh(geo(new BoxGeometry(3.4, 2.16, 0.12)), mat(room.accent, 0.6));
+  frame.position.set(-0.15, 4.93, -4.12);
+  root.add(frame);
+  const illustration = new Mesh(geo(new PlaneGeometry(3.18, 1.99)),
+    own(new MeshBasicMaterial({ map: canvasTex(c, 1, 1), color: 0xffffff })));
+  illustration.position.set(-0.15, 4.93, -4.045);
+  root.add(illustration);
 }
 
 // "detailed" room trim: skirting boards, a picture rail, a framed print and a small window.
@@ -465,7 +610,7 @@ function buildItemMesh(kind: string, color: number, scale: number): Group {
       break;
     case "jar":
       // three.js writes depth for transparent materials; the engine does not unless asked
-      m(new CylinderGeometry(0.24, 0.2, 0.5, 16), own(new MeshStandardMaterial({ color, roughness: 0.15, metalness: 0, transparent: true, opacity: 0.75, depthWrite: true })), 0, 0.26, 0);
+      m(new CylinderGeometry(0.24, 0.2, 0.5, 16), trackColor(own(new MeshStandardMaterial({ color, roughness: 0.15, metalness: 0, transparent: true, opacity: 0.75, depthWrite: true }))), 0, 0.26, 0);
       m(new CylinderGeometry(0.2, 0.2, 0.08, 14), dark, 0, 0.54, 0);
       break;
     case "ribbon":
@@ -483,7 +628,10 @@ function buildItems(lv: Level): void {
   const ringGeo = geo(new RingGeometry(0.42, 0.55, 28));
   for (let i = 0; i < lv.items.length; i++) {
     const it = lv.items[i]!;
+    const itemColors: ColorEntry[] = [];
+    colorSink = lv.colorIn ? itemColors : null;
     const group = buildItemMesh(it.kind, it.color, it.scale);
+    colorSink = null;
     group.position.set(it.pos[0], it.pos[1], it.pos[2]);
     group.rotation.y = it.rotY || 0;
     // grounded selection ring marker
@@ -496,7 +644,25 @@ function buildItems(lv: Level): void {
     // every child mesh pickable
     group.traverse((o) => { if (o instanceof Mesh) { o.userData.itemIndex = i; pickables.push(o); } });
     root.add(group);
-    itemViews.set(i, { group, ring, ringMat, baseY: it.pos[1], bobPhase: it.bobPhase || 0, found: false, hinted: false, lift: 0 });
+    itemViews.set(i, { group, ring, ringMat, baseY: it.pos[1], bobPhase: it.bobPhase || 0, found: false, hinted: false, lift: 0, radar: false, radarMat: null, lifted: 0, covered: false, change: it.change, before: it.pos0 ? [it.pos0[0], it.pos0[2]] : undefined, after: [it.pos[0], it.pos[2]], colorMats: itemColors.length ? itemColors : undefined });
+    if (lv.covers?.includes(i)) {
+      const v = itemViews.get(i)!;
+      // a cloth draped over the object: a low dome, a hem ring, a fold
+      const cloth = new Group();
+      const fabric = own(new MeshStandardMaterial({ color: [0x7a5c8c, 0x5c7a8c, 0x8c6a5c, 0x6a8c5c][i % 4]!, roughness: 0.95, metalness: 0 }));
+      const dome = new Mesh(geo(new SphereGeometry(0.62, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2)), fabric);
+      dome.scale.set(1.15, 0.8, 1);
+      const hem = new Mesh(geo(new CylinderGeometry(0.72, 0.74, 0.05, 18)), fabric);
+      hem.position.y = 0.025;
+      cloth.add(dome, hem);
+      cloth.position.set(it.pos[0], it.pos[1], it.pos[2]);
+      cloth.rotation.y = it.rotY || 0;
+      cloth.traverse((o) => { if (o instanceof Mesh) { o.userData.itemIndex = i; pickables.push(o); } });
+      root.add(cloth);
+      v.cloth = cloth;
+      v.covered = true;
+      group.visible = false;
+    }
   }
 }
 
@@ -505,16 +671,25 @@ function disposeScene(): void {
   for (const d of owned) { try { d.dispose(); } catch { /* gone */ } }
   owned = [];
   pickables = [];
+  roomSurfaces = [];
+  colorEntries = [];
+  colorSink = null;
+  colorTheme = null;
+  colorProgress = 0;
+  colorVisual = 0;
   itemViews.clear();
   root = new Group();
   scene.add(root);
-  particles = null; moteBase = null; flame = null; pendulum = null; candleLight = null; keyLight = null; hemi = null;
+  particles = null; moteBase = null; flame = null; pendulum = null; candleLight = null; lampLight = null; keyLight = null; hemi = null;
+  searchLight = null; searchCandle = null; searchFlame = null; currentTheme = null;
 }
 
 /** The room of a level (null: the empty title backdrop). */
-export function load(lv: Level | null): void {
+export function load(lv: Level | null, opts?: { nightSearch?: boolean }): void {
   disposeScene();
   level = lv;
+  showBefore = false;
+  nightMode = !!(opts?.nightSearch ?? lv?.nightSearch);
   if (!lv) {
     scene.background = new Color(0x0d1420);
     scene.fog = null;
@@ -522,25 +697,32 @@ export function load(lv: Level | null): void {
     return;
   }
   const theme = C.THEMES.find((t) => t.id === lv.theme) || C.THEMES[0]!;
-  buildRoom(theme, lv.seed ^ 0xdec0);
+  buildRoom(theme, lv.seed ^ 0xdec0, lv.room);
   buildItems(lv);
   applyEnv();
+  syncNightMode();
   resetCamera();
 }
 /** Rebuild the room for a new look, keeping item and camera state. */
 function rebuild(): void {
   if (!level) return;
   const states: [number, boolean, boolean, number, number][] = [];
-  for (const [i, v] of itemViews) states.push([i, v.found, v.hinted, v.lift, v.group.rotation.y]);
+  const radars: number[] = [];
+  const opened: number[] = [];
+  for (const [i, v] of itemViews) { states.push([i, v.found, v.hinted, v.lift, v.group.rotation.y]); if (v.radar) radars.push(i); if (v.cloth && !v.covered) opened.push(i); }
   const r = { yaw: rig.yaw, pitch: rig.pitch, dist: rig.dist, target: rig.target.clone() };
   const focus = focusIndex;
-  load(level);
+  const keepNight = nightMode;
+  load(level, { nightSearch: keepNight });
   for (const [i, found, hinted, lift, rot] of states) {
     const v = itemViews.get(i);
     if (!v) continue;
     v.found = found; v.hinted = hinted; v.lift = lift;
     v.group.rotation.y = rot;
   }
+  recalcColorProgress();
+  for (const i of radars) markRadar(i);
+  for (const i of opened) { setCovered(i, false); const v = itemViews.get(i); if (v?.cloth) { v.lifted = 1; v.cloth.visible = false; } }
   rig.yaw = r.yaw; rig.pitch = r.pitch; rig.dist = r.dist; rig.target.copy(r.target);
   focusIndex = focus;
 }
@@ -571,13 +753,92 @@ function applyShadows(): void {
   // The level's map size: at engine.minor ≥ 23 the engine keeps whatever the game sets.
   if (on) keyLight.shadow.mapSize = look.shadows;
   keyLight.shadow.radius = look.shadows === 1024 ? 2 : 3;
+  // Engine 1.58: contact-hardening directional shadows (PCSS) on High/Ultra tiers.
+  keyLight.shadow.penumbra = on && look.shadows >= 2048 ? { angle: 1.8, maxRadius: 0.45 } : null;
 }
 function applyEnv(): void {
   const on = !!look && look.reflections && !!level;
   scene.environment = on ? environment() : null;
-  scene.environmentIntensity = 0.45;
+  scene.environmentIntensity = nightMode ? 0.06 : 0.45;
   // image-based light takes over part of the flat hemisphere fill
-  if (hemi) hemi.intensity = hemiBase * (on ? 0.7 : 1);
+  if (hemi && !nightMode) hemi.intensity = hemiBase * (on ? 0.7 : 1);
+}
+function syncNightMode(): void {
+  if (!level || !currentTheme) return;
+  const on = nightMode;
+  if (searchLight && searchCandle) {
+    if (on) {
+      if (searchLight.parent !== root) root.add(searchLight);
+      if (searchCandle.parent !== root) root.add(searchCandle);
+    } else {
+      if (searchLight.parent === root) root.remove(searchLight);
+      if (searchCandle.parent === root) root.remove(searchCandle);
+    }
+  }
+  if (on) {
+    scene.background = new Color(0x060812);
+    scene.fog = new Fog(0x060812, 16, 36);
+    if (hemi) { hemi.color.setHex(0x1c2848); hemi.groundColor.setHex(0x090c16); hemi.intensity = 0.14; }
+    if (keyLight) { keyLight.color.setHex(0x6e88cc); keyLight.intensity = 0.28; }
+    if (lampLight) lampLight.intensity = 0;
+    scene.environmentIntensity = 0.06;
+  } else {
+    const bg = colorTheme ? colorTheme.bgMono.clone().lerp(colorTheme.bgFull, colorVisual) : new Color(currentTheme.fog);
+    scene.background = bg;
+    scene.fog = new Fog(bg.getHex(), 22, 46);
+    if (hemi) {
+      const fill = colorTheme ? colorTheme.fillMono.clone().lerp(colorTheme.fillFull, colorVisual) : new Color(currentTheme.fill);
+      hemi.color.copy(fill);
+      hemi.groundColor.setHex(0x4a3a28);
+      const envOn = !!look && look.reflections;
+      hemi.intensity = hemiBase * (envOn ? 0.7 : 1);
+    }
+    if (keyLight) {
+      const kc = colorTheme ? colorTheme.keyMono.clone().lerp(colorTheme.keyFull, colorVisual) : new Color(currentTheme.key);
+      keyLight.color.copy(kc);
+      keyLight.intensity = 2.4;
+    }
+    if (lampLight) lampLight.intensity = 30;
+    scene.environmentIntensity = 0.45;
+  }
+}
+export function isNightMode(): boolean { return nightMode; }
+export function setNightMode(on: boolean): void {
+  if (nightMode === on) return;
+  nightMode = on;
+  syncNightMode();
+}
+export function colorInRatio(): number { return colorProgress; }
+function recalcColorProgress(): void {
+  if (!level?.colorIn) { colorProgress = 0; return; }
+  const total = level.items.filter((it) => it.requested).length;
+  let found = 0;
+  for (const [i, v] of itemViews) if (v.found && level.items[i]?.requested) found++;
+  colorProgress = total > 0 ? found / total : 1;
+}
+/** Moves the night-search candle pool toward what sits under the given window pixel. */
+export function aimCandleScreen(x: number, y: number): void {
+  if (!level || !nightMode) return;
+  applyCamera();
+  camera.updateMatrixWorld();
+  ray.setFromCamera(pointerToNdc(x, y), camera);
+  const hits = ray.intersectObjects([...pickables, ...roomSurfaces], false);
+  if (hits.length > 0) {
+    const p = hits[0]!.point.clone();
+    const toCam = camera.position.clone().sub(p).normalize();
+    p.addScaledVector(toCam, 0.9);
+    candleTarget.set(clamp(p.x, -5.6, 5.6), clamp(p.y, 0.55, 5.2), clamp(p.z, -3.4, 3.6));
+  } else {
+    // fallback: intersect a plane at z = -0.8
+    const dz = ray.ray.direction.z;
+    if (Math.abs(dz) > 1e-4) {
+      const t = (-0.8 - ray.ray.origin.z) / dz;
+      if (t > 0) {
+        const p = ray.ray.origin.clone().addScaledVector(ray.ray.direction, t);
+        candleTarget.set(clamp(p.x, -5.6, 5.6), clamp(p.y, 0.55, 5.2), clamp(p.z, -3.4, 3.6));
+      }
+    }
+  }
 }
 export function applyLook(next: Look): void {
   if (look && JSON.stringify(look) === JSON.stringify(next)) return;
@@ -641,6 +902,7 @@ export function focusItem(i: number): void {
   const dest = v.group.position.clone();
   dest.y += 0.3;
   camAnim = { from: rig.target.clone(), to: dest, t: 0, dur: reduced ? 0.01 : 0.35 };
+  if (nightMode) candleTarget.set(clamp(dest.x, -5.6, 5.6), clamp(dest.y + 0.35, 0.55, 5.2), clamp(dest.z + 0.85, -3.4, 3.6));
   // focusing moves the camera; report it so keyboard-only players can
   // satisfy the lesson's look-around step without dragging
   if (onCameraMove) onCameraMove();
@@ -690,6 +952,16 @@ export function inView(x: number, y: number): boolean { return x >= view.x && x 
 // ---- picking ------------------------------------------------------------------------------------------
 const ray = new Raycaster();
 /** The not-yet-found item under a window pixel, or null. */
+/** Spot-the-change rooms show a Before and an After view of the same nook. */
+export let showBefore = false;
+export function setShowBefore(b: boolean): void { showBefore = b; }
+/** Whether an object is in the view being shown (moved objects are in both, at their own place). */
+function shownInView(v: ItemView): boolean {
+  if (v.change === "appeared") return !showBefore;
+  if (v.change === "vanished") return showBefore;
+  return true;
+}
+export function visibleInView(i: number): boolean { const v = itemViews.get(i); return !v || shownInView(v); }
 export function pick(x: number, y: number): number | null {
   if (!level) return null;
   applyCamera();
@@ -699,7 +971,7 @@ export function pick(x: number, y: number): number | null {
   for (const h of hits) {
     const idx = h.object.userData.itemIndex as number | undefined;
     const v = idx == null ? undefined : itemViews.get(idx);
-    if (v && !v.found) return idx!;
+    if (v && !v.found && shownInView(v)) return idx!;
   }
   return null;
 }
@@ -712,9 +984,48 @@ export function itemScreen(i: number): { x: number; y: number } | null {
   return { x: ((_p.x + 1) / 2) * view.W, y: ((1 - _p.y) / 2) * view.H };
 }
 
-export function markFound(i: number): void { const v = itemViews.get(i); if (v) { v.found = true; v.hinted = false; } }
+export function markFound(i: number): void { const v = itemViews.get(i); if (v) { v.found = true; v.hinted = false; recalcColorProgress(); } }
+/** The cloth over an object is lifted (or, undone, laid back). */
+export function setCovered(i: number, covered: boolean): void {
+  const v = itemViews.get(i);
+  if (!v || !v.cloth) return;
+  v.covered = covered;
+  if (covered) { v.lifted = 0; v.cloth.visible = true; v.cloth.position.y = v.baseY; v.cloth.scale.set(1, 1, 1); v.group.visible = false; }
+  else v.group.visible = true;
+}
 export function markHinted(i: number): void { const v = itemViews.get(i); if (v) v.hinted = true; }
-export function markUnfound(i: number): void { const v = itemViews.get(i); if (v) { v.found = false; v.lift = 0; v.group.rotation.y = 0; } }
+/** Radius (room units) of the area a radar sweep lights, and where its centre sits relative to the object. */
+export const RADAR_RADIUS = 1.3;
+export function radarCentre(id: string, pos: readonly number[]): [number, number] {
+  let h = 2166136261;
+  for (let k = 0; k < id.length; k++) h = Math.imul(h ^ id.charCodeAt(k), 16777619) >>> 0;
+  const a = (h % 3600) / 3600 * Math.PI * 2;
+  const d = RADAR_RADIUS * (0.25 + ((h >>> 12) % 100) / 100 * 0.3); // always well inside the disc
+  return [pos[0]! + Math.cos(a) * d, pos[2]! + Math.sin(a) * d];
+}
+/** Light the area around an object (a radar sweep): a soft disc on the floor under it, off-centre so the object itself is not marked. */
+export function markRadar(i: number): void {
+  const v = itemViews.get(i);
+  const it = level?.items[i];
+  if (!v || !it) return;
+  v.radar = true;
+  if (!v.radarMat) {
+    v.radarMat = own(new MeshBasicMaterial({ color: 0x5ad6c8, transparent: true, opacity: 0, side: DoubleSide, depthWrite: false }));
+    const disc = new Mesh(geo(new CircleGeometry(RADAR_RADIUS, 40)), v.radarMat);
+    const [cx, cz] = radarCentre(it.id, it.pos);
+    disc.rotation.x = -Math.PI / 2;
+    disc.position.set(cx, Math.max(0.035, it.pos[1] + 0.03), cz);
+    disc.visible = false;
+    root.add(disc);
+    v.radarDisc = disc;
+  }
+}
+export function markUnfound(i: number): void { const v = itemViews.get(i); if (v) { v.found = false; v.lift = 0; v.group.rotation.y = 0; recalcColorProgress(); } }
+/** Snap every color-in surface to full painted color (for the finished picture showcase). */
+export function finishColorIn(): void {
+  if (!level?.colorIn) return;
+  colorProgress = 1;
+}
 /** Settle every found object into its exact end pose (the round is over). */
 export function settleFound(): void { for (const v of itemViews.values()) if (v.found) { v.lift = 0.35; v.group.position.y = v.baseY + 0.35; } }
 
@@ -747,13 +1058,80 @@ export function update(dtIn: number): void {
     v.lift += (targetLift - v.lift) * Math.min(1, dt * (reduced ? 100 : 8));
     const bob = (!reduced && !v.found) ? Math.sin(t * 1.6 + v.bobPhase) * 0.02 : 0;
     v.group.position.y = v.baseY + v.lift + bob;
+    if (v.change) {
+      const [tx, tz] = showBefore && v.before ? v.before : v.after;
+      const k = Math.min(1, dt * (reduced ? 100 : 9));
+      v.group.position.x += (tx - v.group.position.x) * k;
+      v.group.position.z += (tz - v.group.position.z) * k;
+      v.ring.position.x = v.group.position.x; v.ring.position.z = v.group.position.z;
+      v.group.visible = shownInView(v) && !(v.cloth && v.covered);
+    }
     const isFocus = i === focusIndex;
     const want = v.found ? 0.9 : (v.hinted ? 0.55 + Math.sin(t * 5) * 0.3 : (isFocus ? 0.75 : 0));
     v.ringMat.opacity += (want - v.ringMat.opacity) * Math.min(1, dt * 10);
     // a faded ring must not reach the depth/normal buffers (AO would draw a dark halo)
-    v.ring.visible = v.ringMat.opacity > 0.01;
+    v.ring.visible = v.ringMat.opacity > 0.01 && shownInView(v);
     v.ringMat.color.setHex(v.found ? 0x7dd87d : 0xffb84d);
     if (v.found && !reduced) v.group.rotation.y += dt * 0.6;
+    if (v.cloth && !v.covered && v.cloth.visible) {
+      v.lifted = Math.min(1, v.lifted + dt * (reduced ? 100 : 3));
+      v.cloth.position.y = v.baseY + v.lifted * 0.9;
+      v.cloth.rotation.z = v.lifted * 0.6;
+      v.cloth.scale.setScalar(Math.max(0.01, 1 - v.lifted));
+      if (v.lifted >= 1) v.cloth.visible = false;
+    }
+    if (v.radarMat) {
+      const on = v.radar && !v.found;
+      v.radarMat.opacity += ((on ? 0.2 + (reduced ? 0.05 : Math.sin(t * 3 + i) * 0.08) : 0) - v.radarMat.opacity) * Math.min(1, dt * 8);
+      v.radarDisc!.visible = v.radarMat.opacity > 0.01;
+    }
+    if (v.colorMats) {
+      const want = v.found || colorProgress >= 1 ? 1 : 0;
+      const k = Math.min(1, dt * (reduced ? 100 : 3.2));
+      for (const c of v.colorMats) {
+        if (Math.abs(want - c.blend) > 0.001) {
+          c.blend += (want - c.blend) * k;
+          c.mat.color.copy(c.mono).lerp(c.full, c.blend);
+          if (c.emissiveFull && c.emissiveMono && "emissive" in c.mat && c.mat.emissive) {
+            c.mat.emissive.copy(c.emissiveMono).lerp(c.emissiveFull, c.blend);
+          }
+        }
+      }
+    }
+  }
+  // Color-in bonus room: smoothly wash color over the room surfaces and atmosphere as objects are found.
+  if (colorEntries.length) {
+    const k = Math.min(1, dt * (reduced ? 100 : 2.6));
+    colorVisual += (colorProgress - colorVisual) * k;
+    for (const c of colorEntries) {
+      const want = colorProgress >= 1 || colorProgress >= c.threshold ? 1 : 0;
+      if (Math.abs(want - c.blend) > 0.001) {
+        c.blend += (want - c.blend) * k;
+        c.mat.color.copy(c.mono).lerp(c.full, c.blend);
+        if (c.emissiveFull && c.emissiveMono && "emissive" in c.mat && c.mat.emissive) {
+          c.mat.emissive.copy(c.emissiveMono).lerp(c.emissiveFull, c.blend);
+        }
+      }
+    }
+    if (colorTheme && !nightMode) {
+      const bg = colorTheme.bgMono.clone().lerp(colorTheme.bgFull, colorVisual);
+      scene.background = bg;
+      if (scene.fog) scene.fog.color.copy(bg);
+      if (keyLight) keyLight.color.copy(colorTheme.keyMono).lerp(colorTheme.keyFull, colorVisual);
+      if (hemi) hemi.color.copy(colorTheme.fillMono).lerp(colorTheme.fillFull, colorVisual);
+    }
+  }
+  // Night search moving candle pool
+  if (nightMode && searchLight && searchCandle) {
+    candlePos.lerp(candleTarget, Math.min(1, dt * (reduced ? 100 : 12)));
+    searchLight.position.copy(candlePos);
+    searchCandle.position.copy(candlePos);
+    if (!reduced) {
+      searchLight.intensity = 36 + Math.sin(t * 11) * 3 + Math.sin(t * 21.7) * 2;
+      if (searchFlame) searchFlame.scale.set(1 + Math.sin(t * 12) * 0.14, 1 + Math.sin(t * 14.3) * 0.22, 1);
+    } else {
+      searchLight.intensity = 36;
+    }
   }
   applyCamera();
 }

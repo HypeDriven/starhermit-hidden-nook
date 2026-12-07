@@ -41,8 +41,8 @@ import { kindName, objName, pt, tr } from "./i18n.ts";
 import * as platform from "./platform.ts";
 import * as render from "./render.ts";
 import {
-  ACHIEVEMENTS, app, begin, canUndo, closeSub, copyInvite, currentMode, fmtTime, hint, leaveRound, level, modeName,
-  nextStage, openSub, pause, play, progress, resetView, resume, retry, rulesLines, show, showScores, signIn, startChallenge,
+  ACHIEVEMENTS, app, begin, canUndo, closeSub, copyInvite, currentMode, finishPicture, fmtTime, hint, isCaseClosed, radar, toggleNightMode, toggleView, leaveRound, level, modeName,
+  nextStage, openSub, pause, play, progress, resetView, resume, retry, rulesLines, setNightPref, show, showAlbum, showScores, signIn, startBonus, startChallenge,
   startDaily, startJourney, startLearn, startPractice, state, statusText, tap, themeName, toProgression, toTitle, today, undo, waveText,
 } from "./main.ts";
 import * as audio from "./audio.ts";
@@ -173,13 +173,15 @@ function topBar(L: Layout): number {
 /** The request strip: chips with a swatch, the name and the shape tag (✓ when found). */
 function requestChips(w: number): void {
   if (!state || !level) return;
-  const wave = state.waves[state.wave] ?? [];
+  const wave = (state.waves[state.wave] ?? []).filter((idx) => !level!.spot || state!.items[idx]!.found);
   const items = wave.map((idx) => {
     const it = state!.items[idx]!;
     const name = objName(it.name);
-    const tag = kindName(level!.items[idx]!.kind).toUpperCase();
+    const canHint = !it.found && !it.hinted && state!.allowHints && app.phase === "active";
+    const change = level!.spot ? level!.items[idx]!.change : undefined;
+    const tag = (change ? (change === "moved" ? tr("moved") : change === "appeared" ? tr("appeared") : tr("vanished")).toUpperCase() : kindName(level!.items[idx]!.kind).toUpperCase()) + (it.radar && !it.found ? " · " + tr("radar") : "") + (canHint ? " · ?" : "");
     const width = 14 + 8 + textWidth(name, "chip-name") + 8 + textWidth(tag, "chip-tag") + (it.found ? 8 + textWidth("✓", "chip-check") : 0) + 22;
-    return { idx, it, name, tag, width: Math.min(w, width) };
+    return { idx, it, name, tag, canHint, width: Math.min(w, width) };
   });
   const rows: (typeof items)[] = [[]];
   let used = 0;
@@ -195,15 +197,9 @@ function requestChips(w: number): void {
       const tight = c.width >= w - 0.5;
       const tagW = textWidth(c.tag, "chip-tag");
       const nameW = tight ? Math.max(30, w - 14 - 7 - 22 - (c.it.found ? 20 : 0)) : Math.max(30, c.width - 52 - tagW - (c.it.found ? 16 : 0));
-      ui.row(`chip-${c.idx}`, () => {
-        ui.widget(`swatch-${c.idx}`, {
-          role: "none", size: { width: 14, height: 14 },
-          draw: (rect) => {
-            const k = ui.preferences().scale;
-            draw.roundRect(rect.x, rect.y, rect.width, rect.height, 3 * k, color);
-            draw.strokeRoundRect(rect.x, rect.y, rect.width, rect.height, 3 * k, "#ffffff66", 1);
-          },
-        });
+      const cls = c.it.found ? "chip-found" : c.it.hinted ? "chip-hinted" : "chip";
+      const face = () => ui.row(`chip-${c.idx}-face`, () => {
+        ui.style(__l10nStyle({ text: { color, size: 14 } })).label("●");
         if (tight) {
           ui.column(`chip-${c.idx}-text`, () => { para(c.name, nameW, "chip-name", `chip-name-${c.idx}`); ui.style(__l10nStyle("chip-tag")).label(c.tag); }, { spacing: 1 });
         } else {
@@ -211,14 +207,20 @@ function requestChips(w: number): void {
           ui.style(__l10nStyle("chip-tag")).label(c.tag);
         }
         if (c.it.found) ui.style(__l10nStyle("chip-check")).label("✓");
-      }, { style: c.it.found ? "chip-found" : c.it.hinted ? "chip-hinted" : "chip", spacing: 7, align: "center",
-        tooltip: tr(c.it.found ? "{name}, found" : "{name}, not found", { name: c.name }) });
+      }, { spacing: 7, align: "center" });
+      if (!c.canHint) {
+        ui.column(`chip-${c.idx}`, face, { style: cls, width: c.width,
+          tooltip: tr(c.it.found ? "{name}, found" : "{name}, not found", { name: c.name }) });
+      } else if (ui.style(...__l10nStyle([cls]), __l10nStyle({ width: c.width })).id(`chip-hint-${c.idx}`).button(
+        tr("Hint") + " · " + c.name,
+        { content: face, tooltip: tr("Hint") },
+      )) hint(c.idx);
     }
   }, { spacing: 7 })), { spacing: 7 });
 }
 function leftRail(L: Layout, w: number): void {
   const inner = w;
-  heading("rail-heading", tr("Requests"), inner, "rail-requests");
+  heading("rail-heading", level?.spot ? tr("Changes") : tr("Requests"), inner, "rail-requests");
   if (state && level) {
     requestChips(inner);
     para(tr("Wave {n} of {total} — {wave}", { n: state.wave + 1, total: state.waves.length, wave: waveText() }), inner, "rail-hint", "objective-text");
@@ -226,11 +228,15 @@ function leftRail(L: Layout, w: number): void {
   const found = state ? state.items.filter((i) => i.found).length : 0;
   const total = level && state ? level.items.filter((it) => it.requested).length : 0;
   para(state ? tr("{found} / {total} found", { found, total }) : tr("0 found"), inner, "rail-sub", "hud-progress");
+  if (level?.colorIn && state) para(tr("Room painted: {pct}%", { pct: Math.round(render.colorInRatio() * 100) }), inner, "rail-sub", "hud-painted");
   ui.progress(total ? found / total : 0, inner);
   void L;
 }
-function actionButtons(): Btn[] {
+function actionButtons(includeNight = true): Btn[] {
   const list: Btn[] = [{ id: "btn-hint", text: tr("Hint"), act: hint }];
+  if (state && level && state.mode !== "learn" && state.allowHints && R.radarTarget(state) != null) list.push({ id: "btn-radar", text: tr("Radar"), act: () => radar() });
+  if (level?.spot) list.push({ id: "btn-view", text: render.showBefore ? tr("Show after") : tr("Show before"), act: toggleView });
+  if (includeNight && state && level && state.mode !== "learn") list.push({ id: "btn-night", text: render.isNightMode() ? tr("Daylight") : tr("Night"), act: toggleNightMode });
   if (canUndo()) list.push({ id: "btn-undo", text: tr("Undo"), act: undo });
   list.push({ id: "btn-cam", text: tr("Reset view"), act: resetView });
   return list;
@@ -244,6 +250,7 @@ function scoreBlock(): void {
 function targetList(w: number): void {
   if (!state) return;
   state.items.forEach((it, i) => {
+    if (!render.visibleInView(i)) return;
     const name = objName(it.name);
     const cls = it.found ? "target-found" : i === render.focusIndex ? "target-focus" : "target";
     if (ui.style(__l10nStyle(cls), __l10nStyle({ width: w })).id(`target-${i}`).button(it.found ? tr("{name}, found", { name }) : name, {
@@ -269,13 +276,16 @@ function rightRail(L: Layout, w: number, compactRow: boolean): void {
   const playing = app.phase === "active" || app.phase === "paused";
   if (compactRow) {
     // phones: score and the collapsible object list share one row (stacked in a narrow column)
+    const showNight = playing && L.portrait && !!state && !!level && state.mode !== "learn";
+    const nightLabel = render.isNightMode() ? tr("Daylight") : tr("Night");
+    const nightBtn = (): void => button({ id: "btn-night", text: nightLabel, style: ["btn", "btn-ghost"], act: toggleNightMode });
     const toggle = (): void => {
       if (state) button({ id: "btn-objects", text: (app.objectsOpen ? "▾ " : "▸ ") + tr("Scene objects"), style: ["btn", "btn-ghost"], act: () => { app.objectsOpen = !app.objectsOpen; } });
       else ui.style(__l10nStyle("rail-heading2")).label(tr("Scene objects"));
     };
-    const toggleW = textWidth("▾ " + tr("Scene objects"), ["btn", "btn-ghost"], "button");
-    if (inner < toggleW + 110) ui.column("score-col", () => { scoreBlock(); toggle(); }, { width: inner, spacing: 6 });
-    else ui.row("score-row", () => { scoreBlock(); ui.spacer(); toggle(); }, { width: inner, align: "center" });
+    const toggleW = textWidth("▾ " + tr("Scene objects"), ["btn", "btn-ghost"], "button") + (showNight ? textWidth(nightLabel, ["btn", "btn-ghost"], "button") + 8 : 0);
+    if (inner < toggleW + 110) ui.column("score-col", () => { scoreBlock(); ui.row("score-btns", () => { if (showNight) nightBtn(); toggle(); }, { spacing: 6 }); }, { width: inner, spacing: 6 });
+    else ui.row("score-row", () => { scoreBlock(); ui.spacer(); if (showNight) nightBtn(); toggle(); }, { width: inner, align: "center", spacing: 6 });
     if (app.objectsOpen && state) targetList(inner);
     return;
   }
@@ -325,7 +335,21 @@ function shell(L: Layout): void {
     draw.rect(px + pw, py, f.width - px - pw, ph, COLORS.main);
     draw.strokeRoundRect(px, py, pw, ph, 10, COLORS.line, 1);
   };
-  if (L.portrait) {
+  if (app.phase === "picture") {
+    pf = { x: x0, y: y0, w: W, h: H };
+    paint();
+    const barW = Math.min(460, W - 16);
+    const title = level?.caseIndex != null
+      ? tr("Picture finished — {title}", { title: tr(C.CASE_TITLES[level.caseIndex]!) })
+      : tr("Picture finished!");
+    ui.place("picture-bar", { anchor: "bottom", x: 0, y: 16 }, () => {
+      ui.column("picture-col", () => {
+        heading("h2", title, barW - 28, "picture-title");
+        para(tr("Drag to admire the finished room, or continue to your score."), barW - 28, "note", "picture-note");
+        button({ id: "btn-picture-continue", text: tr("Continue"), style: ["btn", "btn-primary"], act: finishPicture }, barW - 28);
+      }, { spacing: 8, width: barW - 28, align: "center" });
+    }, { style: "rail", width: barW });
+  } else if (L.portrait) {
     const trayH = playing ? (lastHeight.get("tray") ?? 52) : 0;
     const rightH = Math.min(L.lh * (app.objectsOpen ? 0.4 : 0.2), (lastHeight.get("rail-right") ?? 50) + 18);
     const leftH = Math.min(L.lh * 0.3, (lastHeight.get("rail-left") ?? 120) + 20);
@@ -335,7 +359,7 @@ function shell(L: Layout): void {
     railPanel("rail-left", x0, y0 + ph + gap, W, leftH, (iw) => leftRail(L, iw), "rail-compact");
     railPanel("rail-right", x0, y0 + ph + gap + leftH + gap, W, rightH, (iw) => rightRail(L, iw, true), "rail-compact");
     if (playing) {
-      const list = actionButtons();
+      const list = actionButtons(false);
       list.push({ id: "tray-pause", text: tr("Pause"), act: () => pause() });
       lastHeight.set("tray", tray("tray", x0, y0 + ph + gap + leftH + gap + rightH + gap, W, list.map((b) => ({ ...b, id: b.id.replace("btn-", "tray-") }))));
     }
@@ -415,6 +439,7 @@ function dialogs(L: Layout): void {
     case "results": resultsDialog(L); break;
     case "progression": progressionDialog(L); break;
     case "scores": scoresDialog(L); break;
+    case "album": albumDialog(L); break;
     default: break;
   }
 }
@@ -430,6 +455,7 @@ function titleDialog(L: Layout): void {
       { id: "btn-practice", text: tr("Practice"), style: ["btn", "btn-menu"], act: () => show("practice", "btn-practice-go") },
       { id: "btn-challenge", text: tr("Challenge"), style: ["btn", "btn-menu"], act: () => show("challenge", "ch-speed") },
       { id: "btn-scores", text: tr("Score chase"), style: ["btn", "btn-menu"], act: showScores },
+      { id: "btn-album", text: tr("Object album"), badge: tr("{have} / {total}", { have: Object.keys(p.cards).length, total: C.OBJECT_DEFS.length }), style: ["btn", "btn-menu"], act: () => showAlbum() },
     ];
     if (p.tutorialDone) list.push({ id: "btn-learn", text: tr("Replay lesson"), style: ["btn", "btn-menu"], act: startLearn });
     // the top bar's Help and Settings sit behind this modal menu: offered here too
@@ -466,14 +492,28 @@ function journeyDialog(L: Layout): void {
     const minW = 118;
     const cols = Math.max(2, Math.min(4, Math.floor((w + gap) / (minW + gap))));
     const cw = (w - gap * (cols - 1)) / cols;
-    ui.grid("journey-grid", () => {
-      for (let i = 0; i < C.JOURNEY_COUNT; i++) {
-        const open = i <= p.journeyUnlocked;
-        const best = p.bestScores["journey-" + (i + 1)];
-        const text = tr("Stage {n}", { n: i + 1 }) + (open ? "" : " 🔒");
-        button({ id: `stage-${i}`, text, badge: best ? String(best.score) : undefined, disabled: !open, act: () => startJourney(i) }, cw);
+    for (let c = 0; c * C.CASE_SIZE < C.JOURNEY_COUNT; c++) {
+      const stages = C.caseStages(c);
+      const done = stages.filter((j) => !!p.bestScores["journey-" + (j + 1)]).length;
+      const title = tr(C.CASE_TITLES[c]!);
+      heading("h3", tr("Case {n} — {title}", { n: c + 1, title }), w, `case-${c}-title`);
+      para(tr("{done} of {total} cleared", { done, total: stages.length }), w, "note", `case-${c}-progress`);
+      ui.grid(`case-${c}-grid`, () => {
+        for (const i of stages) {
+          const open = i <= p.journeyUnlocked;
+          const best = p.bestScores["journey-" + (i + 1)];
+          const text = tr("Stage {n}", { n: i + 1 }) + (open ? "" : " 🔒");
+          button({ id: `stage-${i}`, text, badge: best ? String(best.score) : undefined, disabled: !open, act: () => startJourney(i) }, cw);
+        }
+      }, { columns: cols, gap });
+      const closed = isCaseClosed(c);
+      const bonusBest = p.bestScores["bonus-" + (c + 1)];
+      if (closed) {
+        button({ id: `bonus-${c}`, text: tr("Color-in bonus"), badge: bonusBest ? String(bonusBest.score) : undefined, style: ["btn", "btn-menu"], act: () => startBonus(c) }, w);
+      } else {
+        para(tr("Clear all 4 stages to unlock the color-in bonus room."), w, "note", `case-${c}-bonus-lock`);
       }
-    }, { columns: cols, gap });
+    }
   }, () => show("modes", "btn-mode-journey"), (w) => flow("journey-foot", [{ id: "btn-journey-back", text: tr("Back"), act: () => show("modes", "btn-mode-journey") }], w));
 }
 function practiceDialog(L: Layout): void {
@@ -507,6 +547,10 @@ function challengeDialog(L: Layout): void {
       button({ id: "ch-speed", text: tr("Speed nook — 90 seconds, 8 objects"), style: ["btn", "btn-menu"], act: () => startChallenge("speed") }, w);
       button({ id: "ch-moves", text: tr("Economy — only 14 taps for 10 objects"), style: ["btn", "btn-menu"], act: () => startChallenge("moves") }, w);
       button({ id: "ch-crowded", text: tr("Crowded shelf — 14 objects, heavy decoys"), style: ["btn", "btn-menu"], act: () => startChallenge("crowded") }, w);
+      button({ id: "ch-dense", text: tr("Dense room — 30 objects on one long strip"), style: ["btn", "btn-menu"], act: () => startChallenge("dense") }, w);
+      button({ id: "ch-change", text: tr("Spot the change — 6 differences between two views"), style: ["btn", "btn-menu"], act: () => startChallenge("change") }, w);
+      button({ id: "ch-colorin", text: tr("Color-in nook — paint the monochrome room as you find objects"), style: ["btn", "btn-menu"], act: () => startChallenge("colorin") }, w);
+      button({ id: "ch-night", text: tr("Night search — silhouette room lit only by your candle"), style: ["btn", "btn-menu"], act: () => startChallenge("night") }, w);
       button({ id: "ch-back", text: tr("Back"), style: ["btn", "btn-menu"], act: () => show("modes", "btn-mode-challenge") }, w);
     }, { spacing: 9 });
   }, () => show("modes", "btn-mode-challenge"));
@@ -518,6 +562,10 @@ function setupDialog(L: Layout): void {
   dialogFrame(tr("Round setup"), L, 560, (w) => {
     heading("h2", tr(modeName(m)), w, "setup-title");
     ui.column("setup-rules", () => rulesLines(lv, m).forEach((t, i) => para(t, w, "body", `setup-rule-${i}`)), { spacing: 3 });
+    if (m !== "learn" && !lv.nightSearch) {
+      const next = ui.id("setup-night").checkbox(tr("Night search (candlelight only)"), app.nightPref);
+      if (next !== app.nightPref) setNightPref(next);
+    }
     para(tr("Seed {seed} · content v{version} · theme {theme}", { seed: lv.seed.toString(36), version: lv.contentVersion, theme: "@t:" + themeName(lv.theme) }), w, "note", "setup-seed");
   }, toTitle, (w) => flow("setup-foot", [
     { id: "btn-begin", text: tr("Begin"), style: ["btn", "btn-primary"], act: begin },
@@ -564,6 +612,8 @@ function settingsDialog(L: Layout): void {
     section("set-a11y", tr("Accessibility"), w, () => {
       const next = ui.id("set-haptics").checkbox(tr("Haptics"), platform.settings.haptics);
       if (next !== platform.settings.haptics) platform.setHaptics(next);
+      const nightNext = ui.id("set-night").checkbox(tr("Night search by default"), app.nightPref);
+      if (nightNext !== app.nightPref) setNightPref(nightNext);
       para(tr("Reduced motion, high contrast, text size and the language are set in the StarHermit Options (F1)."), w, "note");
     });
     section("set-controls", tr("Controls"), w, () => {
@@ -585,6 +635,9 @@ function helpDialog(L: Layout): void {
       [k("prev") + " · " + k("next"), tr("move between objects")],
       [k("select"), tr("select focused object")],
       [k("hint"), tr("hint")],
+      [k("radar"), tr("radar sweep")],
+      [k("toggle_view"), tr("before / after view (spot the change)")],
+      [k("night_mode"), tr("night search lighting")],
       [k("undo"), tr("undo (practice)")],
       [k("reset_view"), tr("reset view")],
       [k("pause"), tr("pause")],
@@ -614,6 +667,7 @@ function resultsDialog(L: Layout): void {
       [tr("Wrong taps ({n})", { n: r.invalids }), "−" + bd.invalidPenalty],
       [tr("Hints used ({n})", { n: r.hintsUsed }), "−" + bd.hintCost],
     ];
+    if (bd.radarCost) rows.push([tr("Radar sweeps ({n})", { n: bd.radarCost / R.SCORE.RADAR_COST }), "−" + bd.radarCost]);
     if (bd.undoCost) rows.push([tr("Undos"), "−" + bd.undoCost]);
     ui.column("score-table", () => {
       rows.forEach(([a, b], i) => ui.row(`score-${i}`, () => { para(a, w - 90, "score-cell"); ui.spacer(); ui.style(__l10nStyle("score-cell")).label(b); }, { style: "score-row", width: w, align: "center" }));
@@ -622,13 +676,31 @@ function resultsDialog(L: Layout): void {
     para(tr("Time {time} · seed {seed} · {n} left unfound", { time: fmtTime(r.elapsedMs), seed: r.seed.toString(36), n: bd.remaining }), w, "note", "results-sub");
     if (r.mode === "daily") para(tr("Daily score saved to your progress."), w);
     if (app.lb) para(app.lb.state === "leaderboardRank" ? pt("leaderboardRank", { rank: app.lb.rank ?? "" }) : pt(app.lb.state), w, "body", "results-lb");
+    if (r.caseNote) {
+      const cn = r.caseNote;
+      para(tr("Clue: the {name} was left at the scene.", { name: objName(cn.clue) }), w, "body", "results-clue");
+      if (cn.closed) {
+        heading("h3", tr("Case closed: {title}!", { title: tr(C.CASE_TITLES[cn.caseNo]!) }), w, "results-case-closed");
+        for (const j of C.caseStages(cn.caseNo)) {
+          const lv = C.journeyLevel(j);
+          para("• " + tr("Clue: the {name} was left at the scene.", { name: objName(lv.items[lv.waves.flat().slice(-1)[0]!]!.name) }), w, "note");
+        }
+        if ((cn.caseNo + 1) * C.CASE_SIZE < C.JOURNEY_COUNT) para(tr("A new case opens: {title}.", { title: tr(C.CASE_TITLES[cn.caseNo + 1]!) }), w);
+      }
+    }
+    if (r.newCards.length) {
+      para(tr("New object cards filed:"), w);
+      badges("results-cards", r.newCards.map((k) => ({ text: "★ " + kindName(k), on: true })), w);
+    }
     if (r.newAch.length) {
       para(tr("Achievement unlocked:"), w);
       badges("results-ach", r.newAch.map((n) => ({ text: "✓ " + tr(n), on: true })), w);
     }
   }, null, (w) => {
     const btns: Btn[] = [{ id: "btn-retry", text: tr("Retry"), style: ["btn", "btn-primary"], act: retry }];
+    if (r.canBonus != null) btns.push({ id: "btn-bonus", text: tr("Color-in bonus"), style: ["btn", "btn-primary"], act: () => startBonus(r.canBonus!) });
     if (r.canNext) btns.push({ id: "btn-next", text: tr("Next stage"), act: nextStage });
+    if (r.newCards.length) btns.push({ id: "btn-results-album", text: tr("Object album"), act: () => showAlbum(r.newCards[0]) });
     if (r.mode === "daily") btns.push({ id: "btn-board", text: tr("Leaderboard"), act: showScores });
     btns.push({ id: "btn-menu", text: tr("Menu"), act: toProgression });
     flow("results-foot", btns, w);
@@ -640,7 +712,57 @@ function progressionDialog(L: Layout): void {
     heading("h2", tr("Progress"), w);
     const next = p.journeyUnlocked < C.JOURNEY_COUNT ? tr("Next journey stage: {n}.", { n: p.journeyUnlocked + 1 }) : tr("Journey complete — mastery track finished!");
     para(next + " " + tr("Objects found all-time: {n}. Daily streak: {days} day(s).", { n: p.foundTotal, days: p.dailyStreak.count }), w, "body", "progress-text");
-  }, toTitle, (w) => flow("progress-foot", [{ id: "btn-back-title", text: tr("Back to title"), style: ["btn", "btn-primary"], act: toTitle }], w));
+    para(tr("Object cards collected: {have} of {total}.", { have: Object.keys(p.cards).length, total: C.OBJECT_DEFS.length }), w, "note", "progress-cards");
+  }, toTitle, (w) => flow("progress-foot", [
+    { id: "btn-back-title", text: tr("Back to title"), style: ["btn", "btn-primary"], act: toTitle },
+    { id: "btn-prog-album", text: tr("Object album"), act: () => showAlbum() },
+  ], w));
+}
+function albumDialog(L: Layout): void {
+  const p = progress();
+  const total = C.OBJECT_DEFS.length;
+  const have = C.OBJECT_DEFS.filter((d) => !!p.cards[d.kind]).length;
+  const back = (): void => { if (app.phase === "results") show("results", "btn-retry"); else toTitle(); };
+  dialogFrame(tr("Object album"), L, 600, (w) => {
+    heading("h2", tr("Object album"), w, "album-heading");
+    para(tr("{have} of {total} kinds collected", { have, total }), w, "note", "album-count");
+    ui.progress(total ? have / total : 0, w);
+    const sel = app.albumKind && p.cards[app.albumKind] ? app.albumKind : null;
+    if (sel) {
+      const entry = p.cards[sel]!;
+      const adj = entry.sample.split(" ")[0] ?? "";
+      const hex = "#" + (C.ADJ_COLORS[adj] ?? 0xffb84d).toString(16).padStart(6, "0");
+      ui.column("album-detail", () => {
+        ui.row("album-detail-head", () => {
+          ui.style(__l10nStyle({ text: { color: hex, size: 18 } })).label("●");
+          heading("h3", kindName(sel), w - 58, "album-detail-title");
+        }, { spacing: 8, align: "center" });
+        if (entry.sample) para(tr("First found: {name}", { name: objName(entry.sample) }), w - 28, "body", "album-detail-sample");
+        para(tr("Found {n} time(s)", { n: entry.count }), w - 28, "note", "album-detail-count");
+        if (C.CARD_NOTES[sel]) para(tr(C.CARD_NOTES[sel]!), w - 28, "body", "album-detail-note");
+      }, { style: "rail", width: w, spacing: 5 });
+    } else if (have === 0) {
+      para(tr("Find objects in any room to file their cards here."), w, "note", "album-empty");
+    }
+    const gap = 8;
+    const cols = Math.max(2, Math.min(4, Math.floor((w + gap) / 138)));
+    const cw = (w - gap * (cols - 1)) / cols;
+    ui.grid("album-grid", () => {
+      for (const d of C.OBJECT_DEFS) {
+        const entry = p.cards[d.kind];
+        if (entry) {
+          const active = d.kind === sel;
+          button({
+            id: `card-${d.kind}`, text: kindName(d.kind), badge: String(entry.count),
+            style: active ? ["btn", "btn-primary"] : ["btn"],
+            act: () => { app.albumKind = d.kind; },
+          }, cw);
+        } else {
+          button({ id: `card-${d.kind}`, text: "???", disabled: true, act: () => undefined }, cw);
+        }
+      }
+    }, { columns: cols, gap });
+  }, back, (w) => flow("album-foot", [{ id: "btn-album-back", text: tr("Back"), act: back }], w));
 }
 function scoresDialog(L: Layout): void {
   const b = app.board;
@@ -668,7 +790,7 @@ function scoresDialog(L: Layout): void {
 
 export function drawScreens(): void {
   if (!(app.sub === "help")) { drawScreensImmediate(); return; }
-  const actions = ["pause","prev","next","select","hint","undo","reset_view"];
+  const actions = ["pause","prev","next","select","hint","radar","toggle_view","night_mode","undo","reset_view"];
   const version = JSON.stringify([(app as any).settings ?? (app as any).options ?? {}, (platform as any).options ?? {}, actions.map((action) => bindings(action))]);
   ui.retain!("help-screen", version, drawScreensImmediate);
 }

@@ -116,7 +116,32 @@ key ArrowRight 1
 frames 5
 key Enter 1
 frames 10
+# lift the cloth over faded candle
+key ArrowRight 1
+frames 5
+key Enter 1
+frames 10
 # find faded candle
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
 key ArrowRight 1
 frames 5
 key Enter 1
@@ -139,7 +164,26 @@ key ArrowRight 1
 frames 5
 key Enter 1
 frames 10
+# lift the cloth over porcelain bell
+key ArrowRight 1
+frames 5
+key Enter 1
+frames 10
 # find porcelain bell
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
+key ArrowRight 1
+frames 5
 key ArrowRight 1
 frames 5
 key Enter 1

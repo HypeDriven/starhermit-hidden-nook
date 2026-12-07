@@ -50,6 +50,9 @@
       status: state.status, reason: state.reason || '',
       undoUsed: state.undoUsed ? 1 : 0,
     };
+    // Radar sweeps join the canonical form only once used, so sessions without one keep their hashes.
+    if (state.hasCovers) s.covered = state.items.map((it) => (it.covered ? 1 : 0)).join('');
+    if (state.radarsUsed) s.radars = state.radarsUsed + ':' + state.items.map((it) => (it.radar ? 1 : 0)).join('');
     return JSON.stringify(s);
   }
 
@@ -61,6 +64,7 @@
     WAVE_CLEAR: 150,
     INVALID_PENALTY: 25,     // subtracted per invalid action
     HINT_COST: 50,           // subtracted per hint
+    RADAR_COST: 20,          // subtracted per radar sweep
     UNDO_COST: 10,
     TIME_BONUS_MAX: 600,     // decays to 0 at par*2
   };
@@ -75,6 +79,8 @@
     const items = level.items.map((it) => ({
       id: it.id, name: it.name, requested: !!it.requested, found: false, hinted: false,
     }));
+    const covers = Array.isArray(level.covers) ? level.covers : [];
+    for (const i of covers) if (items[i]) items[i].covered = true;
     return {
       v: SCHEMA_VERSION,
       levelId: level.id,
@@ -88,6 +94,7 @@
       score: 0,
       invalids: 0,
       hintsUsed: 0,
+      hasCovers: covers.length > 0,
       undoUsed: false,
       elapsedMs: 0,
       moveLimit: level.moveLimit || null,
@@ -110,16 +117,25 @@
     const waveSet = currentWaveSet(state);
     for (let i = 0; i < state.items.length; i++) {
       if (state.items[i].found) continue;
+      if (state.items[i].covered) { out.push({ type: 'open', index: i }); continue; }
       out.push({ type: 'find', index: i, requested: waveSet.has(i) });
     }
     if (state.allowHints && waveSet.size > 0) {
       out.push({ type: 'hint' });
+      if (radarTarget(state) != null) out.push({ type: 'radar' });
     }
     if (state.allowUndo && state.history.length > 0) {
       out.push({ type: 'undo' });
     }
     out.push({ type: 'tick', dtMs: 100 });
     return out;
+  }
+
+  // The lowest pending target of the wave that has no radar sweep yet (null when all have one).
+  function radarTarget(state) {
+    let best = null;
+    for (const idx of currentWaveSet(state)) if (!state.items[idx].radar && (best === null || idx < best)) best = idx;
+    return best;
   }
 
   function currentWaveSet(state) {
@@ -137,11 +153,26 @@
       const it = state.items[cmd.index];
       if (!it) return 'no-such-object';
       if (it.found) return 'already-found';
+      if (it.covered) return 'covered';
+      return null;
+    }
+    if (cmd.type === 'open') {
+      const it = state.items[cmd.index];
+      if (!it) return 'no-such-object';
+      if (!it.covered) return 'not-covered';
       return null;
     }
     if (cmd.type === 'hint') {
       if (!state.allowHints) return 'hints-disabled';
-      if (currentWaveSet(state).size === 0) return 'nothing-to-hint';
+      const pending = currentWaveSet(state);
+      if (pending.size === 0 || (cmd.index !== undefined && !pending.has(cmd.index))) return 'nothing-to-hint';
+      return null;
+    }
+    if (cmd.type === 'radar') {
+      if (!state.allowHints) return 'hints-disabled';
+      const pending = currentWaveSet(state);
+      if (pending.size === 0) return 'nothing-to-hint';
+      if (cmd.index !== undefined ? !pending.has(cmd.index) || state.items[cmd.index].radar : radarTarget(state) === null) return 'nothing-to-radar';
       return null;
     }
     if (cmd.type === 'undo') {
@@ -224,14 +255,25 @@
           }
         }
       }
+    } else if (cmd.type === 'open') {
+      if (next.allowUndo) next.history.push(snapshotForUndo(state));
+      const it = next.items[cmd.index];
+      it.covered = false;
+      events.push({ type: 'open', index: cmd.index, name: it.name, requested: currentWaveSet(next).has(cmd.index) });
     } else if (cmd.type === 'hint') {
       const waveSet = currentWaveSet(next);
-      // Deterministic hint choice: lowest index in the wave.
-      const idx = Math.min.apply(null, Array.from(waveSet));
+      // Existing replays and the generic Hint control omit the index.
+      const idx = cmd.index ?? Math.min(...waveSet);
       next.items[idx].hinted = true;
       next.hintsUsed += 1;
       next.score = Math.max(0, next.score - SCORE.HINT_COST);
       events.push({ type: 'hint', index: idx, name: next.items[idx].name });
+    } else if (cmd.type === 'radar') {
+      const idx = cmd.index ?? radarTarget(next);
+      next.items[idx].radar = true;
+      next.radarsUsed = (next.radarsUsed || 0) + 1;
+      next.score = Math.max(0, next.score - SCORE.RADAR_COST);
+      events.push({ type: 'radar', index: idx, name: next.items[idx].name });
     } else if (cmd.type === 'undo') {
       const snap = next.history.pop();
       const hist = next.history;
@@ -280,9 +322,10 @@
     const time = state.status === 'complete' && state.reason === 'all-found' ? timeBonus(state) : 0;
     const invalidPenalty = state.invalids * SCORE.INVALID_PENALTY;
     const hintCost = state.hintsUsed * SCORE.HINT_COST;
+    const radarCost = (state.radarsUsed || 0) * SCORE.RADAR_COST;
     const undoCost = (state.undoCount || 0) * SCORE.UNDO_COST;
-    const total = Math.max(0, items + waves + time - invalidPenalty - hintCost - undoCost);
-    return { items, waves, time, invalidPenalty, hintCost, undoCost, total, found, remaining: countRemaining(state) };
+    const total = Math.max(0, items + waves + time - invalidPenalty - hintCost - radarCost - undoCost);
+    return { items, waves, time, invalidPenalty, hintCost, radarCost, undoCost, total, found, remaining: countRemaining(state) };
   }
 
   // --- tie-break ordering -----------------------------------------------------
@@ -366,7 +409,7 @@
   return {
     SCHEMA_VERSION, SCORE,
     mulberry32, hashString, hashState, serializeState,
-    createSession, legalActions, currentWaveSet, explainIllegal, applyCommand,
+    createSession, legalActions, currentWaveSet, radarTarget, explainIllegal, applyCommand,
     isTerminal, countRemaining, timeBonus, scoreBreakdown, compareResults,
     makeReplayEnvelope, replay, verifyReplay, migrateState,
   };

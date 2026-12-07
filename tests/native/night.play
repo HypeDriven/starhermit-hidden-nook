@@ -1,0 +1,23 @@
+# Night search lighting mode: Challenge entry starts with candlelight only,
+# and the HUD toggles cleanly between Daylight and Night search lighting.
+until 300 Hidden Nook
+frames 60
+click =Challenge
+until 60 Night search
+frames 10
+click Night search — silhouette room lit only by your candle
+until 60 silhouettes in the dark
+frames 10
+save night-setup
+click =Begin
+until 400 =Pause
+frames 30
+expect Daylight
+save night-on
+click =Daylight
+frames 20
+expect Night
+save night-off
+click =Night
+frames 20
+expect Daylight

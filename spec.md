@@ -17,8 +17,8 @@ candle burns down.
 | Genre | Observation / hidden-object puzzle, single player |
 | Players | 1; asynchronous competition through the StarHermit high-score board |
 | Session | 90 s (early journey stage) to ~4 min (late stage); a daily run is one round |
-| Platforms | A StarHermit engine script game (engine 1.55.0, host API 1.55): natively in the StarHermit client and in desktop and mobile browsers through the engine's web runtime, portrait and landscape |
-| Rendering | `starhermit:scene` (three.js-like) drawing a fully procedural scene — no meshes are loaded for gameplay geometry; every object is built at runtime from primitives in `render.ts` `buildItemMesh` |
+| Platforms | A StarHermit engine script game (engine 1.58.0, host API 1.58): natively in the StarHermit client and in desktop and mobile browsers through the engine's web runtime, portrait and landscape |
+| Rendering | `starhermit:scene` (three.js-like) drawing procedural and hand-composed dioramas. No meshes are loaded for gameplay geometry, and every object is built at runtime from primitives in `render.ts` `buildItemMesh` |
 | Persistence | The game's save (`starhermit:storage` `saves`): the checksummed progress document on the device and, signed in, in the player's cloud slot |
 | Build id | `version=1.0.0` in `starhermit.txt`; content schema `CONTENT_VERSION = 2`; rules schema `SCHEMA_VERSION = 2` |
 
@@ -26,7 +26,7 @@ candle burns down.
 
 | Path | Responsibility |
 |---|---|
-| `starhermit.txt` | Manifest: name, owner, `server=score-script.js`, version, cover, `launch=index.html`, `engine.api=1`, `engine.entry=native/main.ts`, `engine.version=1.55.0`, `engine.minor=55`, capabilities (platform, storage, clipboard), the `control.*` keys and `engine.gamepad.*` buttons. |
+| `starhermit.txt` | Manifest: name, owner, `server=score-script.js`, version, cover, `launch=index.html`, `engine.api=1`, `engine.entry=native/main.ts`, `engine.version=1.58.0`, `engine.minor=58`, capabilities (platform, storage, clipboard), the `control.*` keys and `engine.gamepad.*` buttons. |
 | `index.html`, `starhermit-files.json` | The engine's web loader and file index, written by `npm run package` (`starhermit package --web .`); never edited by hand. |
 | `native/main.ts` | Entry module: the state machine, command dispatch and events, the lesson, focus cycling, pointer / keyboard / gamepad input, progression and achievements, the fixed-step rules clock. |
 | `native/screens.ts` | Every screen, rail, tray, dialog and the toast in `starhermit:ui`; picks the layout from the window's logical size. |
@@ -69,7 +69,11 @@ screen-reader path cannot state as a sentence.
 **3. A cost for guessing, never a wall.**
 Tapping a wrong object costs 25 points and is announced; it never ends the round, never hides
 the object, never locks input. Hints cost 50 points and are always available while any wave
-target remains. This rules out lives, fail-on-mistake, and ad-gated hints; it rules in a scoring
+target remains. A radar sweep (the Radar button, key G, left stick press) is the cheaper second hint: it costs 20 points
+and lights a 1.3-unit disc on the floor around the lowest pending target of the set that has no sweep yet, with the
+disc centre offset (by a hash of the object id) so the object itself is not marked; it needs the player to spot the
+object inside the disc. It is the `radar` command (`radarsUsed`, per-item `radar`), joins the state hash only once used, shows in the
+results as "Radar sweeps (n)", and forfeits the Steady Eye achievement like a hint. The Radar button is absent in the Learn lesson, which teaches one rule at a time. This rules out lives, fail-on-mistake, and ad-gated hints; it rules in a scoring
 model where a careless clear still beats a quit.
 
 **4. Deterministic to the last point.**
@@ -162,8 +166,9 @@ machine reason for anything else (`already-found`, `no-such-object`, `hints-disa
      `all-found`. If the index is *not* in the wave set: `invalids += 1`, `−25` (floored at 0),
      emit `invalid`. Then, if a move limit exists and finds ≥ limit while requested items remain,
      terminate with reason `move-limit`.
-   - **hint** — mark the *lowest* index in the current wave set as hinted (deterministic, never
-     random), `hintsUsed += 1`, `−50`.
+   - **hint** — mark the current wave's explicitly requested index as hinted when provided.
+     The generic Hint control and older replays still use the lowest pending index.
+     Either action adds one to `hintsUsed` and subtracts 50 points.
    - **undo** — pop the snapshot, restore it while preserving `history`, `log` and the incremented
      tick, `−10`, set `undoUsed`.
 5. Append the command to `log` and return `{ state, events, error }`.
@@ -215,10 +220,10 @@ target, which makes a hinted round replay identically.
 | Mode | Content | Timer | Taps | Undo | Ranked | Notes |
 |---|---|---|---|---|---|---|
 | **Learn** | `C.tutorialLevel()` — stage 0 at seed `0x70f7` | none | — | yes | no | Five scripted lessons over a real round. Auto-entered on first Play. |
-| **Journey** | 40 stages, `C.journeyLevel(i)`, seed `0x5eed000 + i*7919` | from stage 11 | from stage 21 | stages 1–10 | no (local bests) | Stage grid; stage *n* unlocks after clearing *n−1*. |
+| **Journey** | 40 stages, `C.journeyLevel(i)`, seed `0x5eed000 + i*7919`. Stages 2–4 use hand-placed targets, furniture and original wall illustrations. | from stage 11 | from stage 21 | stages 1–10 | no (local bests) | Stage grid; stage *n* unlocks after clearing *n−1*. |
 | **Daily** | `C.dailyLevel(day)` — seed `hash('hidden-nook-daily:' + YYYY-MM-DD)`, stage index and theme also derived from the day | per stage tier | per tier | no | **yes** | One shared level worldwide per UTC day; replay-validated submission. |
 | **Practice** | `C.practiceLevel(diff, seed)` at stage index 2 / 12 / 27 | tier default | tier default | always | no | Seed field is editable and inspectable. |
-| **Challenge** | Speed (stage 12, 90 s), Economy (stage 20, 14 taps), Crowded (stage 30, heavy decoys) | per kind | per kind | no | no | Random seed per attempt. |
+| **Challenge** | Speed (stage 12, 90 s), Economy (stage 20, 14 taps), Crowded (stage 30, heavy decoys), Dense room (one wave of 30 targets among 10 decoys, 600 s, no undo), Spot the change (6 differences between a Before and an After view, 180 s), Color-in nook (8 targets that paint a monochrome room, no timer), Night search (silhouette room lit only by your candle, 240 s) | per kind | per kind | no | no | Random seed per attempt. |
 
 ### Difficulty curve — `C.tierFor(index)`
 
@@ -255,7 +260,7 @@ screen, greyed until earned.
 | Select an object | Click it, or click its row in the scene-object list | Tap it, or tap its row (list opens from **▸ Scene objects**) |
 | Move focus | `prev` / `next` (default ← ↑ / → ↓) cycle the not-yet-found items and ease the camera onto each | — |
 | Confirm focus | `select` (Enter / Space) | — |
-| Hint / Undo / Reset view / Pause | `hint` H, `undo` U, `reset_view` R, `pause` Escape; the rail's buttons | The tray's Hint / Undo / Reset view / Pause |
+| Hint / Radar / Night / Undo / Reset view / Pause | `hint` H, `radar` G, `night_mode` N, `toggle_view` V, `undo` U, `reset_view` R, `pause` Escape; the rail's buttons | The tray's buttons (wrapping neatly on narrow screens) |
 | Gamepad | Left stick, D-pad or the shoulders cycle focus, South (A) selects, East (B) or Start pauses, North (Y) hints, West (X) undoes, the right stick press resets the view | — |
 
 The actions are declared in `starhermit.txt` and rebound in the runtime's Options (Settings →
@@ -351,8 +356,8 @@ hemisphere fill tinted by the theme, and an interior point lamp at `(0, 5.2, 1.5
 theme keeps the shelves legible. ACES filmic tone mapping at exposure 1.35, sRGB output, and a fog
 band from 22 to 46 units that lets the room's edges fall into the case.
 
-**Graphics.** The runtime's Options choose the graphics level (Auto by the device, or one of ten
-levels). The engine-owned effects (shadows and their map size, ambient occlusion, bloom, the
+**Graphics.** The runtime's Options offer Auto and Custom. Auto recommends a level for the
+device. Custom starts with Auto's level and lets the player lower individual effects. The engine-owned effects (shadows and their map size, ambient occlusion, bloom, the
 grade, anti-aliasing) come from the level's own settings (`levelSettings()`, the table every
 StarHermit game reads); the game's art maps the level's quality tier onto the browser build's four
 presets (`native/quality.ts`), and the level's particle budget against the tier's anchor level
@@ -503,7 +508,7 @@ language through the engine's `starhermit.*` keys.
 ## 12. StarHermit integration
 
 The game is a StarHermit engine script game (`starhermit.txt`: `engine.api=1`,
-`engine.entry=native/main.ts`, `engine.version=1.55.0`, `engine.minor=55`,
+`engine.entry=native/main.ts`, `engine.version=1.58.0`, `engine.minor=58`,
 `engine.capabilities=platform,storage,clipboard`), keeping `name`, `description`, `owner`,
 `server=score-script.js`, `version`, `contentVersion=2` and `cover=cover.jpg`.
 
@@ -619,9 +624,6 @@ viewport; nothing clipped at 1280×800, 390×844 or 844×390 (dialogs scroll ins
 - **Non-requested decoys are pickable and penalised, but decoys never become requested.** A level's
   requested set is fixed at generation, so a player who memorises a daily's decoys has a small edge
   on a retry (dailies are unranked).
-- **The hint is always the lowest pending index.** It is deterministic (required for replay), but a
-  player who spams hints gets the wave's targets in a predictable order rather than the "hardest to
-  see" one.
 - **Undo does not restore the camera.** The rules snapshot is exact; the view stays where it was.
 - **Anchor collisions.** Placement anchors are shuffled and jittered ±0.25, so at 30 objects two
   items can visually overlap on a shelf. They remain separately pickable (the raycast returns the
@@ -660,9 +662,63 @@ The string tables include complete regional variants for `fr-BE`, `de-BE`, `en-S
 
 <!-- regional-localization:end -->
 
-## Engine 1.55.0
+### Cases
 
-Browser play uses the StarHermit 1.55.0 web runtime on WebGPU, or WebGL 2 where WebGPU is missing. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
+The 40 Journey stages are grouped into 10 cases of four (`C.CASE_SIZE`, `C.CASE_TITLES`, `C.caseOf(stage)`, derived from the
+stage index, so saves are unchanged): the stage list shows each case under "Case n — title" with "x of 4 cleared" from the stage
+bests. Clearing a stage shows its clue on the results ("Clue: the {last object asked for} was left at the scene."); clearing
+the fourth stage of a case (every stage of it has a best) shows "Case closed: title!" with the case's four clues, names the
+next case, and unlocks that case's Color-in bonus room. Unlocking is still sequential.
+
+### Object cards
+
+The first time a player finds any of the 20 object kinds (`C.OBJECT_DEFS`), a card is filed in the progress document
+(`cards[kind] = { firstAt, count, sample }`, sanitized and merged across devices while keeping legacy v2 browser saves intact).
+First discovery triggers a toast ("New card filed: {kind}") and newly filed kinds are highlighted on Results. **Object album**
+on the Title screen, Results, and Progress lets the player browse all 20 kinds, track collection progress, and read each
+discovered kind's first-found specimen name, total finds, color swatch, and field note (`C.CARD_NOTES`). Undiscovered kinds
+show as `???`.
+
+### Color-in bonus rooms
+
+Closing a Journey case unlocks its deterministic **Color-in bonus** room (`C.bonusLevel(caseIndex)`, 8 targets among 4 decoys,
+unhurried with undo allowed, also playable with a random seed via Challenge → *Color-in nook*). The room starts monochrome
+in warm sketch tones; finding each object immediately restores its color and washes color progressively across the room's
+surfaces and atmosphere while the left rail tracks "Room painted: {pct}%". Once all targets are found, the rails clear away
+to display the **Finished picture** showcase where the player can orbit and admire the fully painted room before continuing
+to the results screen.
+
+### Night search
+
+**Night search** is a lighting mode toggleable from the Round setup card, Settings (*Night search by default*), in-round via
+the **Night / Daylight** button or `night_mode` (key N), and offered directly as Challenge → *Night search* (`level.nightSearch`).
+While active, the overhead lamp turns off, ambient and key lighting dim to deep moonlight so objects read as silhouettes, and a
+warm flickering search candle pools clear light across the room — following the pointer on desktop, touch drags on mobile, and
+focused objects on keyboard/gamepad. Night search is purely visual and leaves rules state and replay hashes unchanged.
+
+### Spot the change
+
+The Challenge menu's *Spot the change* is one wave of 6 targets (`C.changeLevel(seed)`, stage 12 tier, 180 s, no undo,
+`level.spot`) among 8 decoys: two objects moved (`pos0` is where they stood before), two appear only in the After view and
+two vanish from it. Which objects change is drawn on its own stream; names and positions come from the ordinary
+generator. The nook is shown in two views and the Show before / Show after button (key V) flips between *Show before* and *Show after*; the
+view is UI state only, so the rules and replays see plain `find` commands. A tap hits only objects present in the shown
+view (moved ones in both, at their own place); focus cycling and the Scene objects list likewise list only what the shown
+view holds. The left rail is headed *Changes*, names no target (the objective line says "Spot what differs…"), and lists a
+found change with its tag MOVED, APPEARED or VANISHED. A wrong tap, a hint and a radar sweep work as in any round.
+
+### Cloths over objects
+
+From stage 7 on (`C.COVER_FROM_STAGE = 6`, any level that is not a tier override), `floor(items / 5)` objects, targets or
+decoys, lie under a cloth (`level.covers`, chosen on a separate random stream from the seed, so the rest of the level is
+unchanged). A covered object cannot be found (`covered`): tapping it, its cloth, or selecting it by key issues the free `open`
+command (no points, no tap against the move limit, announced as "You lift the cloth: name"), the cloth lifts away and the
+object is shown; the next tap finds it. Undo (where allowed) lays the cloth back. The rules card says how many objects are
+covered. The Learn lesson and stages 1-6 have none. The state hash gains the covered flags only for levels that have covers.
+
+## Engine 1.58.0
+
+Browser play uses the StarHermit 1.58.0 web runtime on WebGPU, or WebGL 2 where WebGPU is missing. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
 
 The help screen replays through retained native UI while its contents, options, layout and key bindings are unchanged.
 
@@ -672,4 +728,4 @@ Higher graphics tiers use native per-object motion blur for moving pieces and ef
 
 On engine 1.53.0 and later, browser play through WebGL 2 compiles a frame's shader programs together and holds that frame until they are linked, blends skinned meshes in one pass, reuses the window pass's depth, and uses a hardware WebGL 2 context when WebGPU's adapter is software.
 
-On engine 1.55.0 (host API minor 55), slow devices get the engine's resolution and quality budget at the lowest graphics levels.
+On engine 1.58.0 (host API minor 58), slow devices get the engine's resolution and quality budget at the lowest graphics levels, and high-tier directional shadows use contact-hardening penumbras (`shadow.penumbra`).

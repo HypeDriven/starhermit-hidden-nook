@@ -1,0 +1,17 @@
+# A radar sweep in a Practice round: the Radar button lights an area (no ring
+# on the object), the request chip is tagged "radar", and the round carries on.
+until 300 Hidden Nook
+frames 60
+click =Practice
+until 60 Start practice
+frames 20
+click =Start practice
+until 60 Begin
+frames 10
+click =Begin
+until 400 =Pause
+frames 20
+click =Radar
+frames 20
+expect radar
+save radar

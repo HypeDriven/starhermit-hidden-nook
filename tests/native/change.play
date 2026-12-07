@@ -1,0 +1,26 @@
+# Spot the change: the challenge, its rules card, the round with the Show
+# before button flipping the view, the "Changes" rail with its progress line.
+until 300 Hidden Nook
+frames 60
+click =Challenge
+until 60 Spot the change
+frames 10
+click Spot the change — 6 differences between two views
+until 60 Begin
+frames 10
+expect Spot 6 changes
+save change-setup
+click =Begin
+until 400 =Pause
+frames 30
+expect Changes
+expect 0 / 6 found
+expect Show before
+save change-after
+click =Show before
+frames 20
+expect Show after
+save change-before
+click =Show after
+frames 10
+expect Show before

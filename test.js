@@ -16,6 +16,207 @@ function ok(name, fn) {
   catch (e) { console.error('FAIL ' + name + ': ' + (e && e.stack || e)); process.exitCode = 1; }
 }
 
+ok('composed Journey rooms keep stage IDs, target waves, and item names', () => {
+  const decorations = new Set();
+  for (const index of [1, 2, 3]) {
+    const level = C.journeyLevel(index);
+    const generated = C.generateLevel(index, level.seed);
+    assert.ok(C.validateLevel(level).ok);
+    assert.strictEqual(level.id, generated.id);
+    assert.deepStrictEqual(level.waves, generated.waves);
+    assert.deepStrictEqual(level.items.map((item) => item.name), generated.items.map((item) => item.name));
+    assert.notDeepStrictEqual(level.items.map((item) => item.pos), generated.items.map((item) => item.pos));
+    decorations.add(level.room.decoration);
+    for (const { pos: [x, y, z] } of level.items) {
+      assert.ok(y === 0 || level.room.furniture.some(([sx, top, sz, w, d]) =>
+        y === top && Math.abs(x - sx) < w / 2 && Math.abs(z - sz) < d / 2));
+    }
+  }
+  assert.strictEqual(decorations.size, 3);
+  assert.strictEqual(C.practiceLevel('easy', 456).room, undefined);
+});
+
+ok('targeted and legacy hints both replay with one hint charge', () => {
+  const level = C.journeyLevel(1);
+  const state = R.createSession(level);
+  const [first, second] = [...R.currentWaveSet(state)].sort((a, b) => a - b);
+  const chosen = R.applyCommand(state, { type: 'hint', index: second });
+  const fallback = R.applyCommand(state, { type: 'hint' });
+  assert.ifError(chosen.error);
+  assert.ifError(fallback.error);
+  assert.strictEqual(chosen.events[0].index, second);
+  assert.strictEqual(chosen.state.items[first].hinted, false);
+  assert.strictEqual(chosen.state.items[second].hinted, true);
+  assert.strictEqual(chosen.state.hintsUsed, 1);
+  assert.strictEqual(fallback.events[0].index, first);
+  assert.strictEqual(R.applyCommand(state, { type: 'hint', index: level.waves[1][0] }).error, 'nothing-to-hint');
+  for (const hinted of [chosen.state, fallback.state]) {
+    assert.ok(R.verifyReplay(level, R.makeReplayEnvelope(hinted)).ok);
+  }
+});
+
+ok('dense room: one long strip of 30 targets validates, is deterministic, and replays', () => {
+  const level = C.challengeLevel('dense', 2024);
+  assert.deepStrictEqual(level, C.denseLevel(2024));
+  assert.ok(C.validateLevel(level).ok, JSON.stringify(C.validateLevel(level).errors));
+  assert.strictEqual(level.waves.length, 1);
+  assert.strictEqual(level.waves[0].length, C.DENSE_TARGETS);
+  assert.strictEqual(level.items.length, C.DENSE_TARGETS + C.DENSE_DECOYS);
+  assert.strictEqual(new Set(level.items.map((i) => i.name)).size, level.items.length);
+  assert.strictEqual(level.allowUndo, false);
+  // existing tiers are untouched by the override hook
+  assert.strictEqual(C.generateLevel(30, 5).items.length, C.tierFor(30).items + C.tierFor(30).decoys);
+
+  let s = R.createSession(level, { mode: 'challenge' });
+  assert.strictEqual(R.currentWaveSet(s).size, C.DENSE_TARGETS);
+  const decoy = level.items.findIndex((i) => !i.requested);
+  s = R.applyCommand(s, { id: 'd', type: 'find', index: decoy }).state;
+  assert.strictEqual(s.invalids, 1);
+  let id = 0;
+  for (const idx of level.waves[0]) {
+    assert.strictEqual(s.status, 'active');
+    s = R.applyCommand(s, { id: 'f' + id++, type: 'find', index: idx }).state;
+  }
+  assert.strictEqual(s.reason, 'all-found');
+  assert.ok(R.verifyReplay(level, R.makeReplayEnvelope(s)).ok);
+});
+
+ok('radar sweep: lights the lowest pending target once, costs points, replays, leaves hashes alone without it', () => {
+  const level = C.journeyLevel(3);
+  let s = R.createSession(level, { mode: 'practice' });
+  const base = R.hashState(s);
+  const first = Math.min(...R.currentWaveSet(s));
+  assert.ok(R.legalActions(s).some((a) => a.type === 'radar'));
+  const r1 = R.applyCommand(s, { id: 'r1', type: 'radar' });
+  assert.strictEqual(r1.error, null);
+  s = r1.state;
+  assert.strictEqual(s.items[first].radar, true);
+  assert.strictEqual(s.items[first].hinted, false);
+  assert.strictEqual(s.radarsUsed, 1);
+  assert.strictEqual(s.score, 0); // clamped at zero from a zero start
+  assert.notStrictEqual(R.hashState(s), base);
+  assert.strictEqual(r1.events[0].type, 'radar');
+  assert.notStrictEqual(R.radarTarget(s), first);
+  assert.strictEqual(R.applyCommand(s, { id: 'r2', type: 'radar', index: first }).error, 'nothing-to-radar');
+  for (const idx of level.waves[0]) s = R.applyCommand(s, { id: 'f' + idx, type: 'find', index: idx }).state;
+  assert.strictEqual(R.scoreBreakdown(s).radarCost, R.SCORE.RADAR_COST);
+  assert.ok(R.verifyReplay(level, R.makeReplayEnvelope(s)).ok);
+  assert.strictEqual(R.applyCommand(R.createSession(level, { mode: 'practice' }), { id: 'x', type: 'tick', dtMs: 100 }).state.radarsUsed, undefined);
+});
+
+ok('cloths: later stages cover some objects; opening is free, finding needs it, replays and undo hold', () => {
+  assert.deepStrictEqual(C.journeyLevel(2).covers, []);
+  const level = C.practiceLevel('medium', 99);
+  assert.ok(level.allowUndo);
+  assert.ok(C.validateLevel(level).ok, JSON.stringify(C.validateLevel(level).errors));
+  assert.ok(level.covers.length >= 1 && level.covers.length === Math.floor(level.items.length / 5));
+  assert.deepStrictEqual(level, C.practiceLevel('medium', 99));
+  let s = R.createSession(level, { mode: 'practice' });
+  const c = level.covers[0];
+  assert.ok(s.items[c].covered);
+  assert.strictEqual(R.applyCommand(s, { id: 'a', type: 'find', index: c }).error, 'covered');
+  assert.ok(R.legalActions(s).some((a) => a.type === 'open' && a.index === c));
+  assert.ok(!R.legalActions(s).some((a) => a.type === 'find' && a.index === c));
+  const h0 = R.hashState(s);
+  const r = R.applyCommand(s, { id: 'b', type: 'open', index: c });
+  assert.strictEqual(r.error, null);
+  assert.strictEqual(r.state.items[c].covered, false);
+  assert.strictEqual(r.state.score, s.score);
+  assert.strictEqual(r.state.invalids, 0);
+  assert.notStrictEqual(R.hashState(r.state), h0);
+  assert.strictEqual(R.applyCommand(r.state, { id: 'c', type: 'open', index: c }).error, 'not-covered');
+  const back = R.applyCommand(r.state, { id: 'u', type: 'undo' }).state;
+  assert.strictEqual(back.items[c].covered, true);
+  s = r.state;
+  for (const idx of level.waves.flat()) {
+    if (s.items[idx].covered) s = R.applyCommand(s, { id: 'o' + idx, type: 'open', index: idx }).state;
+    s = R.applyCommand(s, { id: 'f' + idx, type: 'find', index: idx }).state;
+  }
+  assert.strictEqual(s.reason, 'all-found');
+  assert.ok(R.verifyReplay(level, R.makeReplayEnvelope(s)).ok);
+});
+
+ok('spot the change: 6 changed objects (2 moved, 2 appeared, 2 vanished) among unchanged decoys; deterministic; replays', () => {
+  const level = C.challengeLevel('change', 2024);
+  assert.deepStrictEqual(level, C.changeLevel(2024));
+  assert.ok(C.validateLevel(level).ok, JSON.stringify(C.validateLevel(level).errors));
+  assert.strictEqual(level.spot, true);
+  assert.strictEqual(level.items.length, C.SPOT_CHANGES + C.SPOT_DECOYS);
+  assert.strictEqual(level.waves.length, 1);
+  assert.strictEqual(level.waves[0].length, C.SPOT_CHANGES);
+  const kinds = level.waves[0].map((i) => level.items[i].change).sort();
+  assert.deepStrictEqual(kinds, ['appeared', 'appeared', 'moved', 'moved', 'vanished', 'vanished']);
+  assert.ok(level.items.every((it) => it.requested === !!it.change));
+  assert.deepStrictEqual(level.covers, []);
+  assert.notDeepStrictEqual(C.changeLevel(2025).waves, level.waves);
+  let s = R.createSession(level, { mode: 'challenge' });
+  const decoy = level.items.findIndex((i) => !i.requested);
+  s = R.applyCommand(s, { id: 'd', type: 'find', index: decoy }).state;
+  assert.strictEqual(s.invalids, 1);
+  for (const idx of level.waves[0]) s = R.applyCommand(s, { id: 'f' + idx, type: 'find', index: idx }).state;
+  assert.strictEqual(s.reason, 'all-found');
+  assert.ok(R.verifyReplay(level, R.makeReplayEnvelope(s)).ok);
+});
+
+ok('cases: stages group into cases of four with distinct titles and derive from the stage index', () => {
+  assert.strictEqual(C.CASE_SIZE, 4);
+  assert.strictEqual(C.CASE_TITLES.length * C.CASE_SIZE, C.JOURNEY_COUNT);
+  assert.strictEqual(new Set(C.CASE_TITLES).size, C.CASE_TITLES.length);
+  assert.strictEqual(C.caseOf(0), 0);
+  assert.strictEqual(C.caseOf(3), 0);
+  assert.strictEqual(C.caseOf(4), 1);
+  assert.strictEqual(C.caseOf(39), 9);
+  assert.deepStrictEqual(C.caseStages(2), [8, 9, 10, 11]);
+  // every stage has a last object to leave as its clue
+  for (let i = 0; i < C.JOURNEY_COUNT; i++) { const l = C.journeyLevel(i); assert.ok(l.items[l.waves.flat().slice(-1)[0]].name); }
+});
+
+ok('object cards: every object kind has a unique non-empty field note', () => {
+  const notes = new Set();
+  for (const def of C.OBJECT_DEFS) {
+    const note = C.CARD_NOTES[def.kind];
+    assert.ok(typeof note === 'string' && note.length > 10, 'missing note for ' + def.kind);
+    notes.add(note);
+  }
+  assert.strictEqual(notes.size, C.OBJECT_DEFS.length);
+});
+
+ok('color-in bonus rooms: deterministic, unhurried, validate, and replay cleanly', () => {
+  for (let c = 0; c < C.CASE_TITLES.length; c++) {
+    const b = C.bonusLevel(c);
+    assert.deepStrictEqual(b, C.bonusLevel(c));
+    assert.ok(C.validateLevel(b).ok, JSON.stringify(C.validateLevel(b).errors));
+    assert.strictEqual(b.colorIn, true);
+    assert.strictEqual(b.caseIndex, c);
+    assert.strictEqual(b.timeLimitSeconds, null);
+    assert.strictEqual(b.moveLimit, null);
+    assert.strictEqual(b.allowUndo, true);
+    assert.strictEqual(b.items.length, C.BONUS_TARGETS + C.BONUS_DECOYS);
+  }
+  const ch = C.challengeLevel('colorin', 777);
+  assert.ok(C.validateLevel(ch).ok);
+  assert.strictEqual(ch.colorIn, true);
+  let s = R.createSession(C.bonusLevel(0), { mode: 'bonus' });
+  for (const idx of C.bonusLevel(0).waves.flat()) s = R.applyCommand(s, { id: 'b' + idx, type: 'find', index: idx }).state;
+  assert.strictEqual(s.reason, 'all-found');
+  assert.ok(R.verifyReplay(C.bonusLevel(0), R.makeReplayEnvelope(s)).ok);
+});
+
+ok('night search challenge: deterministic, nightSearch enabled, validates and replays', () => {
+  const level = C.challengeLevel('night', 4242);
+  assert.deepStrictEqual(level, C.challengeLevel('night', 4242));
+  assert.ok(C.validateLevel(level).ok, JSON.stringify(C.validateLevel(level).errors));
+  assert.strictEqual(level.nightSearch, true);
+  assert.strictEqual(level.theme, 'night');
+  let s = R.createSession(level, { mode: 'challenge' });
+  for (const idx of level.waves.flat()) {
+    if (s.items[idx].covered) s = R.applyCommand(s, { id: 'o' + idx, type: 'open', index: idx }).state;
+    s = R.applyCommand(s, { id: 'f' + idx, type: 'find', index: idx }).state;
+  }
+  assert.strictEqual(s.reason, 'all-found');
+  assert.ok(R.verifyReplay(level, R.makeReplayEnvelope(s)).ok);
+});
+
 // ---- rules: legality ------------------------------------------------------------
 ok('createSession produces valid initial state', () => {
   const lvl = C.journeyLevel(0);
@@ -170,9 +371,9 @@ ok('same seed + commands = identical state hash (seed sweep)', () => {
     const rng = R.mulberry32(seed);
     let id = 0;
     while (s.status === 'active' && id < 60) {
-      const legal = R.legalActions(s).filter((a) => a.type === 'find' && a.requested);
+      const legal = R.legalActions(s).filter((a) => a.type === 'open' || (a.type === 'find' && a.requested));
       const pick = legal[Math.floor(rng() * legal.length)];
-      cmds.push({ id: id++, type: 'find', index: pick.index });
+      cmds.push({ id: id++, type: pick.type, index: pick.index });
       cmds.push({ id: id++, type: 'tick', dtMs: 700 });
       s = R.applyCommand(s, cmds[cmds.length - 2]).state;
       s = R.applyCommand(s, cmds[cmds.length - 1]).state;

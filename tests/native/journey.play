@@ -66,6 +66,7 @@ frames 10
 until 120 Nook cleared!
 frames 30
 expect 1650
+expect Clue: the
 save journey-results
 click =Next stage
 until 60 Begin
