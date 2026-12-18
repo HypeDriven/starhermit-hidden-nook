@@ -17,7 +17,7 @@ candle burns down.
 | Genre | Observation / hidden-object puzzle, single player |
 | Players | 1; asynchronous competition through the StarHermit high-score board |
 | Session | 90 s (early journey stage) to ~4 min (late stage); a daily run is one round |
-| Platforms | A StarHermit engine script game (engine 1.71.0, host API 1.70): natively in the StarHermit client and in desktop and mobile browsers through the engine's web runtime, portrait and landscape |
+| Platforms | A StarHermit engine script game (engine 1.72.0, host API 1.71): natively in the StarHermit client and in desktop and mobile browsers through the engine's web runtime, portrait and landscape |
 | Rendering | `starhermit:scene` (three.js-like) drawing procedural and hand-composed dioramas. No meshes are loaded for gameplay geometry, and every object is built at runtime from primitives in `render.ts` `buildItemMesh` |
 | Persistence | The game's save (`starhermit:storage` `saves`): the checksummed progress document on the device and, signed in, in the player's cloud slot |
 | Build id | `version=1.0.0` in `starhermit.txt`; content schema `CONTENT_VERSION = 2`; rules schema `SCHEMA_VERSION = 2` |
@@ -26,7 +26,7 @@ candle burns down.
 
 | Path | Responsibility |
 |---|---|
-| `starhermit.txt` | Manifest: name, owner, `server=score-script.js`, version, cover, `launch=index.html`, `engine.api=1`, `engine.entry=native/main.ts`, `engine.version=1.71.0`, `engine.minor=70`, capabilities (platform, storage, clipboard), the `control.*` keys and `engine.gamepad.*` buttons. |
+| `starhermit.txt` | Manifest: name, owner, `server=score-script.js`, version, cover, `launch=index.html`, `engine.api=1`, `engine.entry=native/main.ts`, `engine.version=1.72.0`, `engine.minor=71`, capabilities (platform, storage, clipboard), the `control.*` keys and `engine.gamepad.*` buttons. |
 | `index.html`, `starhermit-files.json` | The engine's web loader and file index, written by `npm run package` (`starhermit package --web .`); never edited by hand. |
 | `native/main.ts` | Entry module: the state machine, command dispatch and events, the lesson, focus cycling, pointer / keyboard / gamepad input, progression and achievements, the fixed-step rules clock. |
 | `native/screens.ts` | Every screen, rail, tray, dialog and the toast in `starhermit:ui`; picks the layout from the window's logical size. |
@@ -508,7 +508,7 @@ language through the engine's `starhermit.*` keys.
 ## 12. StarHermit integration
 
 The game is a StarHermit engine script game (`starhermit.txt`: `engine.api=1`,
-`engine.entry=native/main.ts`, `engine.version=1.71.0`, `engine.minor=70`,
+`engine.entry=native/main.ts`, `engine.version=1.72.0`, `engine.minor=71`,
 `engine.capabilities=platform,storage,clipboard`), keeping `name`, `description`, `owner`,
 `server=score-script.js`, `version`, `contentVersion=2` and `cover=cover.jpg`.
 
@@ -716,9 +716,9 @@ command (no points, no tap against the move limit, announced as "You lift the cl
 object is shown; the next tap finds it. Undo (where allowed) lays the cloth back. The rules card says how many objects are
 covered. The Learn lesson and stages 1-6 have none. The state hash gains the covered flags only for levels that have covers.
 
-## Engine 1.71.0
+## Engine 1.72.0
 
-Browser play uses the StarHermit 1.71.0 web runtime on WebGPU, or WebGL 2 where WebGPU is missing. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
+Browser play uses the StarHermit 1.72.0 web runtime on WebGPU, or WebGL 2 where WebGPU is missing. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
 
 The help screen replays through retained native UI while its contents, options, layout and key bindings are unchanged.
 
@@ -730,4 +730,4 @@ On engine 1.53.0 and later, browser play through WebGL 2 compiles a frame's shad
 
 On engine 1.59.0 (host API minor 59) and later, slow devices get the engine's resolution and quality budget at the lowest graphics levels, and high-tier directional shadows use contact-hardening penumbras (`shadow.penumbra`). There is no device-orientation or idle-attract path.
 
-On engine 1.71.0 (host API minor 70), memory limits the manifest leaves unset follow the device (video or unified memory, system memory, and the graphics level). File textures fit that level's longer-side cap on upload; `engine.textures.fit` stays on. The wallpaper tile is 512², under every cap, so it uploads whole. Canvas textures the room paints stay the size `quality.ts` asks and are not fitted. Instance, GPU, mesh, image and heap ceilings stay at the engine defaults: a dense room is a few dozen meshes. Run meshes, colony room classification, model residency and search lists are unused; the diorama is primitives and the scene list is the round's remaining objects.
+On engine 1.72.0 (host API minor 71), memory limits the manifest leaves unset follow the device (video or unified memory, system memory, and the graphics level). File textures fit that level's longer-side cap on upload; `engine.textures.fit` stays on. The wallpaper tile is 512², under every cap, so it uploads whole. Canvas textures the room paints stay the size `quality.ts` asks and are not fitted. Instance, GPU, mesh, image and heap ceilings stay at the engine defaults: a dense room is a few dozen meshes. Run meshes, colony room classification, model residency and search lists are unused; the diorama is primitives and the scene list is the round's remaining objects.
